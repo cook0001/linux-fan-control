@@ -1,0 +1,12 @@
+#!/bin/sh
+export PYTHONPATH="${SNAP}/lib/python3/dist-packages:${SNAP}/usr/lib/python3/dist-packages:${PYTHONPATH}"
+
+if [ "$1" = "gui" ] || [ -z "$1" ]; then
+    shift 2>/dev/null || true
+    exec /usr/bin/python3 -m fancontrol.gui "$@"
+elif [ "$1" = "tray" ]; then
+    shift
+    exec /usr/bin/python3 -m fancontrol.tray "$@"
+else
+    exec /usr/bin/python3 -m fancontrol.cli "$@"
+fi

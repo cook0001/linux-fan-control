@@ -1,0 +1,87 @@
+{
+  "cases": [
+    {
+      "name": "balanced_ramp_and_deadband_hold",
+      "profile": "balanced",
+      "tuning": {
+        "hysteresis_deadband": 2.0,
+        "step_down_rate": 5.0,
+        "smoothing_window_sec": 1,
+        "critical_temp": 84.0
+      },
+      "steps": [
+        {"t": 0.0, "temp": 40.0, "expected_pct": 5.0},
+        {"t": 1.0, "temp": 65.0, "expected_pct": 42.0},
+        {"t": 2.0, "temp": 75.0, "expected_pct": 73.0},
+        {"t": 3.0, "temp": 73.5, "expected_pct": 73.0}
+      ]
+    },
+    {
+      "name": "deadband_step_down_and_peak_reset",
+      "profile": "balanced",
+      "tuning": {
+        "hysteresis_deadband": 2.0,
+        "step_down_rate": 20.0,
+        "smoothing_window_sec": 1,
+        "critical_temp": 84.0
+      },
+      "steps": [
+        {"t": 0.0, "temp": 75.0, "expected_pct": 73.0},
+        {"t": 2.0, "temp": 55.0, "expected_pct": 33.0},
+        {"t": 4.0, "temp": 55.0, "expected_pct": 19.0},
+        {"t": 6.0, "temp": 65.0, "expected_pct": 42.0},
+        {"t": 8.0, "temp": 63.5, "expected_pct": 42.0}
+      ]
+    },
+    {
+      "name": "firmware_mode_with_emergency_clamp",
+      "profile": "firmware",
+      "tuning": {
+        "hysteresis_deadband": 2.0,
+        "step_down_rate": 3.0,
+        "smoothing_window_sec": 2,
+        "critical_temp": 84.0
+      },
+      "steps": [
+        {"t": 0.0, "temp": 55.0, "expected_pct": null},
+        {"t": 1.0, "temp": 83.5, "expected_pct": null},
+        {"t": 2.0, "temp": 84.0, "expected_pct": 100.0},
+        {"t": 3.0, "temp": 72.0, "expected_pct": null}
+      ]
+    },
+    {
+      "name": "custom_curve_interpolation",
+      "profile": "custom",
+      "custom_points": [[70.0, 80.0], [30.0, 0.0], [50.0, 40.0]],
+      "tuning": {
+        "hysteresis_deadband": 2.0,
+        "step_down_rate": 10.0,
+        "smoothing_window_sec": 1,
+        "critical_temp": 90.0
+      },
+      "steps": [
+        {"t": 0.0, "temp": 20.0, "expected_pct": 0.0},
+        {"t": 2.0, "temp": 40.0, "expected_pct": 20.0},
+        {"t": 4.0, "temp": 60.0, "expected_pct": 60.0},
+        {"t": 6.0, "temp": 85.0, "expected_pct": 80.0}
+      ]
+    },
+    {
+      "name": "time_window_smoothing",
+      "profile": "custom",
+      "custom_points": [[0.0, 0.0], [100.0, 100.0]],
+      "tuning": {
+        "hysteresis_deadband": 0.0,
+        "step_down_rate": 100.0,
+        "smoothing_window_sec": 4,
+        "critical_temp": 95.0
+      },
+      "steps": [
+        {"t": 0.0, "temp": 60.0, "expected_pct": 60.0},
+        {"t": 1.0, "temp": 40.0, "expected_pct": 50.0},
+        {"t": 2.0, "temp": 40.0, "expected_pct": 46.67},
+        {"t": 6.0, "temp": 40.0, "expected_pct": 40.0}
+      ]
+    }
+  ]
+}

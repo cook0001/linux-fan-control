@@ -1,0 +1,3 @@
+#!/bin/sh
+export PYTHONPATH="${SNAP}/lib/python3/dist-packages:${SNAP}/usr/lib/python3/dist-packages:${PYTHONPATH}"
+exec /usr/bin/python3 -m fancontrol.daemon "$@"

@@ -1,0 +1,19 @@
+#!/bin/sh
+export PYTHONPATH="${SNAP}/lib/python3/dist-packages:${SNAP}/usr/lib/python3/dist-packages:${PYTHONPATH}"
+
+case "$1" in
+    tray)
+        shift
+        exec /usr/bin/python3 -m fancontrol.tray "$@"
+        ;;
+    status|set-profile|set-rpm|set-percent|auto|daemon)
+        exec /usr/bin/python3 -m fancontrol.cli "$@"
+        ;;
+    gui)
+        shift
+        exec /usr/bin/python3 -m fancontrol.gui "$@"
+        ;;
+    *)
+        exec /usr/bin/python3 -m fancontrol.gui "$@"
+        ;;
+esac

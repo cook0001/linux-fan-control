@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to publish (for example, v2.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    name: Build, GPG Sign & Publish Linux Packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Run quality control tests
+        run: |
+          python3 -m py_compile fancontrol/*.py tests/*.py
+          bash -n scripts/*.sh
+          sh -n bin/*
+          python3 -W error -m unittest discover -s tests -v
+
+      - name: Install Linux packaging and GPG tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev rpm gnupg
+          python3 -m pip install --upgrade build
+
+      - name: Build Linux packages (.deb, .rpm, wheel, sdist)
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          VERSION="${RELEASE_TAG#v}" ./scripts/build-linux-packages.sh
+
+      - name: GPG sign Linux packages and generate signed SHA256SUMS.txt
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          ./scripts/sign-linux-gpg.sh dist
+          (
+            cd dist
+            rm -f SHA256SUMS.txt SHA256SUMS.txt.asc
+            sha256sum *.deb *.rpm *.whl *.tar.gz > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+          ./scripts/sign-linux-gpg.sh --checksums-only dist
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          generate_release_notes: true
+          files: dist/*

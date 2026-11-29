@@ -1,0 +1,36 @@
+[Desktop Entry]
+Name=Linux Fan Control
+Comment=Hardware fan controller and thermal monitor for Linux
+Exec=linux-fan-control gui
+Icon=fan-control
+Terminal=false
+Type=Application
+Categories=System;HardwareSettings;Settings;Utility;
+Keywords=fan;temperature;thermal;hardware;speed;rpm;applesmc;hwmon;
+StartupNotify=true
+StartupWMClass=io.github.linux_fan_control.app
+Actions=Tray;Firmware;Quiet;Balanced;Performance;Max;
+
+[Desktop Action Tray]
+Name=Start System Tray Indicator
+Exec=linux-fan-control tray
+
+[Desktop Action Firmware]
+Name=Restore Firmware Auto
+Exec=linux-fan-control set-profile firmware
+
+[Desktop Action Quiet]
+Name=Set Quiet Profile
+Exec=linux-fan-control set-profile quiet
+
+[Desktop Action Balanced]
+Name=Set Balanced Profile
+Exec=linux-fan-control set-profile balanced
+
+[Desktop Action Performance]
+Name=Set Performance Profile
+Exec=linux-fan-control set-profile performance
+
+[Desktop Action Max]
+Name=Set Maximum Profile
+Exec=linux-fan-control set-profile maximum

@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+*.snap
+parts/
+prime/
+stage/
+.snapcraft/
+.pytest_cache/
+.DS_Store

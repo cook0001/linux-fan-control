@@ -1,0 +1,61 @@
+name: linux-fan-control
+title: Linux Fan Control
+base: core26
+version: '2.0.0'
+summary: Hardware fan controller and thermal monitor for Linux
+license: BSD-3-Clause
+icon: assets/icons/fan-control.svg
+contact: https://github.com/cook0001/linux-fan-control/issues
+issues: https://github.com/cook0001/linux-fan-control/issues
+source-code: https://github.com/cook0001/linux-fan-control
+website: https://github.com/cook0001/linux-fan-control
+description: |
+  Hardware fan controller and thermal monitor for Linux supporting Apple SMC
+  (Mac Pro, MacBook, Mac mini) and standard PC hwmon PWM controllers.
+
+  Features:
+  - Privileged background daemon with peer-credential IPC authorization
+  - Normalized percentage fan curves with acoustic hysteresis and spike smoothing
+  - GTK4 + Libadwaita desktop app and Ayatana top-panel indicator
+  - Firmware automatic mode and fail-safe restoration on daemon exit
+
+grade: stable
+confinement: classic
+
+apps:
+  linux-fan-control:
+    command: bin/linux-fan-control
+    desktop: usr/share/applications/linux-fan-control.desktop
+
+  gui:
+    command: bin/linux-fan-gui
+
+  tray:
+    command: bin/linux-fan-tray
+
+  daemon:
+    command: bin/linux-fan-controld
+    daemon: simple
+    restart-condition: on-failure
+
+parts:
+  linux-fan-control:
+    plugin: dump
+    source: .
+    organize:
+      assets/linux-fan-control.desktop: usr/share/applications/linux-fan-control.desktop
+      assets/icons/fan-control.svg: usr/share/icons/hicolor/scalable/apps/fan-control.svg
+      scripts/enable-control.sh: share/linux-fan-control/enable-control.sh
+      fancontrol: lib/python3/dist-packages/fancontrol
+    override-build: |
+      craftctl default
+      ICON_DIR="$CRAFT_PART_INSTALL/usr/share/icons/hicolor/scalable/apps"
+      ln -sf fan-control.svg "$ICON_DIR/io.github.linux_fan_control.app.svg"
+      ln -sf fan-control.svg "$ICON_DIR/linux-fan-control.svg"
+      chmod 0755 "$CRAFT_PART_INSTALL/share/linux-fan-control/enable-control.sh"
+    prime:
+      - bin/*
+      - lib/python3/dist-packages/fancontrol/*
+      - share/linux-fan-control/enable-control.sh
+      - usr/share/applications/linux-fan-control.desktop
+      - usr/share/icons/hicolor/scalable/apps/*
