@@ -1,0 +1,20 @@
+name: Feature request
+description: Propose hardware support or a new capability for linux-fan-control
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Hardware controller or use case
+      description: Describe the sensor/PWM chip, distro environment, or fan curve workflow you want supported.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Outline how the daemon, GUI, tray, or CLI should behave.
+    validations:
+      required: true

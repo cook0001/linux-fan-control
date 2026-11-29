@@ -1,0 +1,56 @@
+name: Bug report
+description: Report a daemon, GUI, tray, CLI, or hardware driver issue in linux-fan-control
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - linux-fan-controld (systemd daemon / sysfs writes)
+        - linux-fan-gui (GTK4 / Libadwaita app)
+        - linux-fan-tray (System tray indicator)
+        - linux-fan-control (CLI)
+        - Hardware detection (Apple SMC / hwmon PWM)
+        - Packaging (Snap / systemd unit)
+    validations:
+      required: true
+
+  - type: input
+    id: system
+    attributes:
+      label: Linux distribution, kernel version, and hardware / Mac model
+      placeholder: "e.g. Ubuntu 24.04, Linux 6.8, MacPro6,1 (applesmc) or ASUS X670 (nct6775)"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version and install method
+      placeholder: "e.g. v1.1.0, Snap / installed from source"
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the issue and expected behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Daemon logs and sysfs output
+      description: Include `journalctl -u linux-fan-controld` output and relevant `/sys/class/hwmon` or `applesmc` details.
+      render: text
