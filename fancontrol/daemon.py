@@ -614,6 +614,7 @@ class FanDaemon:
                 print(
                     f"[Daemon Alert] Critical temperature: {ctrl_temp:.1f}°C >= {crit_thresh:.1f}°C",
                     file=sys.stderr,
+                    flush=True,
                 )
 
         stall_rpm = int(self.alerts_cfg.get("fan_stall_rpm", 250))
@@ -643,6 +644,7 @@ class FanDaemon:
                         print(
                             f"[Daemon Alert] Fan stall on {fan['id']}: {curr_rpm} RPM < {stall_rpm} RPM",
                             file=sys.stderr,
+                            flush=True,
                         )
 
         self.active_alerts = new_alerts
@@ -772,7 +774,7 @@ class FanDaemon:
                 signal.signal(signal.SIGINT, _handle_exit)
                 signal.signal(signal.SIGTERM, _handle_exit)
 
-            print(f"[Daemon] Active on {self.socket_path} (profile={self.curves.active_profile})")
+            print(f"[Daemon] Active on {self.socket_path} (profile={self.curves.active_profile})", flush=True)
             last_control_time = 0.0
             last_wall_time = time.time()
             last_mono_time = time.monotonic()
@@ -798,7 +800,7 @@ class FanDaemon:
                             self._control_step(now=now)
                             self._needs_immediate_step = False
                     except Exception as e:
-                        print(f"[Daemon] Control step error: {e}", file=sys.stderr)
+                        print(f"[Daemon] Control step error: {e}", file=sys.stderr, flush=True)
                     last_control_time = now
 
                 if self.server_sock is None:
@@ -831,7 +833,7 @@ class FanDaemon:
     def stop(self) -> None:
         if not self._running and self.server_sock is None and self._wake_r is None:
             return
-        print("[Daemon] Stopping and restoring hardware firmware fan control...")
+        print("[Daemon] Stopping and restoring hardware firmware fan control...", flush=True)
         self._running = False
         if self._sleep_monitor is not None:
             try:

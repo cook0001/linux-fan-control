@@ -66,7 +66,8 @@ After=multi-user.target
 [Service]
 Type=simple
 ${ENV_LINE}
-ExecStart=${PYTHON_BIN} -m fancontrol.daemon
+Environment=PYTHONUNBUFFERED=1
+ExecStart=${PYTHON_BIN} -u -m fancontrol.daemon
 Restart=always
 RestartSec=2
 KillSignal=SIGTERM
