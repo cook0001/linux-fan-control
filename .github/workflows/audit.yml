@@ -1,0 +1,36 @@
+name: Security Audit
+
+on:
+  schedule:
+    - cron: '0 2 * * 0'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    name: Python Dependency Vulnerability Audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Audit Python package and dependencies
+        run: |
+          set -euo pipefail
+          python3 -m venv "${RUNNER_TEMP}/audit-venv"
+          "${RUNNER_TEMP}/audit-venv/bin/pip" install --upgrade pip pip-audit
+          "${RUNNER_TEMP}/audit-venv/bin/pip" install .
+          "${RUNNER_TEMP}/audit-venv/bin/pip" check
+          "${RUNNER_TEMP}/audit-venv/bin/pip-audit"
