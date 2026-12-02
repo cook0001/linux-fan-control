@@ -1,0 +1,109 @@
+name: Notify PatchCraft Site
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to sync (defaults to latest release)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: notify-patchcraft-site-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    name: Dispatch Release to PatchCraft Site
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TARGET_REPOS: "fancontrol.patchcraft.dev,patchcraft.dev"
+    steps:
+      - name: Check GitHub App credentials
+        id: check
+        env:
+          APP_ID: ${{ secrets.PATCHCRAFT_SYNC_APP_ID }}
+          APP_KEY: ${{ secrets.PATCHCRAFT_SYNC_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::PATCHCRAFT_SYNC_APP_ID / PATCHCRAFT_SYNC_APP_PRIVATE_KEY not configured yet; skipping cross-repo dispatch."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate GitHub App token
+        id: app-token
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.PATCHCRAFT_SYNC_APP_ID }}
+          private-key: ${{ secrets.PATCHCRAFT_SYNC_APP_PRIVATE_KEY }}
+          owner: cook0001
+          repositories: "fancontrol.patchcraft.dev,patchcraft.dev"
+
+      - name: Dispatch release payload
+        if: steps.check.outputs.configured == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REPO_FULL: ${{ github.repository }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          TAG=""
+          if [ "$EVENT_NAME" = "release" ]; then
+            TAG="$EVENT_TAG"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          fi
+
+          if [ -n "$TAG" ]; then
+            gh api "repos/${REPO_FULL}/releases/tags/${TAG}" > release.json
+          else
+            if ! gh api "repos/${REPO_FULL}/releases/latest" > release.json 2>/dev/null; then
+              gh api "repos/${REPO_FULL}/releases?per_page=1" --jq '.[0]' > release.json
+            fi
+          fi
+
+          if [ ! -s release.json ] || [ "$(jq -r '.tag_name // empty' release.json)" = "" ]; then
+            echo "::error::No release metadata found for ${REPO_FULL}."
+            exit 1
+          fi
+
+          jq -n \
+            --arg source_repo "$REPO_FULL" \
+            --arg repo_name "$REPO_NAME" \
+            --slurpfile rel release.json \
+            '($rel[0]) as $r | {
+              event_type: "app_release",
+              client_payload: {
+                source_repo: $source_repo,
+                repo_name: $repo_name,
+                tag: $r.tag_name,
+                version: ($r.tag_name | sub("^v"; "")),
+                release_name: ($r.name // $r.tag_name),
+                release_url: $r.html_url,
+                prerelease: ($r.prerelease // false),
+                published_at: ($r.published_at // $r.created_at // ""),
+                assets: [($r.assets // [])[:30][] | {name: .name, url: .browser_download_url}]
+              }
+            }' > payload.json
+
+          export GH_TOKEN="$APP_TOKEN"
+          IFS=',' read -ra TARGETS <<< "$TARGET_REPOS"
+          for target in "${TARGETS[@]}"; do
+            target="${target// /}"
+            [ -z "$target" ] && continue
+            echo "Dispatching app_release to cook0001/${target}..."
+            gh api "repos/cook0001/${target}/dispatches" --method POST --input payload.json
+          done
