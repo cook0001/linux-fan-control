@@ -20,9 +20,10 @@ from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 from .config import ConfigManager
 from .curves import VALID_PROFILES, FanCurveManager, clamp, percent_to_rpm, rpm_to_percent
 from .hardware import HardwareManager
+from .power import SystemSleepMonitor, read_power_source
 
 MAX_IPC_BYTES = 65536
-READ_ONLY_ACTIONS = frozenset({"status", "get_history"})
+READ_ONLY_ACTIONS = frozenset({"status", "summary", "get_history"})
 LINUX_ALLOWED_GROUPS = ("fancontrol", "sudo", "wheel", "adm")
 MACOS_ALLOWED_GROUPS = ("admin", "wheel")
 AUTHORIZED_UIDS_FILE = "/etc/linux-fan-control/authorized_uids"
@@ -142,16 +143,128 @@ class FanDaemon:
 
         self.history: Deque[Dict[str, Any]] = deque(maxlen=60)
         self.alerts_cfg: Dict[str, Any] = dict(alerts_cfg)
+        self.power_cfg: Dict[str, Any] = dict(
+            self.config.get("power", {"battery_auto_profile_enabled": False, "battery_profile": "quiet"})
+        )
+        self.ac_profile: str = self.curves.active_profile
+        self.power_source: str = read_power_source(self.hw.sysfs_root)
+        self.sleep_state: str = "awake"
+        self._session_battery_override: bool = False
+        self._last_power_check_at: float = 0.0
         self.active_alerts: List[Dict[str, Any]] = []
         self.last_crit_alert_time: float = 0.0
         self.last_stall_alert_time: float = 0.0
         self.last_fan_targets_rpm: Dict[str, int] = {}
 
+        self._last_temps: Optional[Dict[str, Any]] = None
+        self._prev_control_temp: Optional[float] = None
+        self._last_all_sensors_temps: Optional[Dict[str, Any]] = None
+        self._last_all_sensors_at: float = 0.0
+        self._last_fans: List[Dict[str, Any]] = []
+        self._last_full_status_at: float = 0.0
+        self._needs_immediate_step: bool = False
+
         self.socket_path = socket_path or default_socket_path()
-        self.running = False
+        self._running = False
         self.server_sock: Optional[socket.socket] = None
+        self._wake_r: Optional[int] = None
+        self._wake_w: Optional[int] = None
+        self._sleep_monitor: Optional[SystemSleepMonitor] = None
         self._lock = threading.Lock()
         self._daemon_uid = os.geteuid()
+
+        if self.power_cfg.get("battery_auto_profile_enabled") and self.power_source == "battery":
+            self.curves.set_profile(str(self.power_cfg.get("battery_profile", "quiet")))
+
+    @property
+    def running(self) -> bool:
+        return self._running
+
+    @running.setter
+    def running(self, value: bool) -> None:
+        self._running = bool(value)
+        if not self._running:
+            self._wake_loop()
+
+    def _wake_loop(self) -> None:
+        fd = self._wake_w
+        if fd is not None:
+            try:
+                os.write(fd, b"\x01")
+            except OSError:
+                pass
+
+    def _auto_profile_active(self) -> bool:
+        return bool(
+            self.power_cfg.get("battery_auto_profile_enabled")
+            and self.power_source == "battery"
+            and not self._session_battery_override
+            and not self.manual_override
+        )
+
+    def on_will_sleep(self) -> None:
+        with self._lock:
+            self.sleep_state = "sleeping"
+            self.hw.restore_failsafe()
+            self.hw.invalidate_write_cache()
+        self._wake_loop()
+
+    def on_did_wake(self) -> None:
+        with self._lock:
+            self.hw.rescan_hardware()
+            self.hw.invalidate_write_cache()
+            self.curves.reset_for_wake()
+            self.power_source = read_power_source(self.hw.sysfs_root)
+            self._last_power_check_at = time.monotonic()
+            if (
+                self.power_cfg.get("battery_auto_profile_enabled")
+                and not self.manual_override
+                and not self._session_battery_override
+            ):
+                target = (
+                    str(self.power_cfg.get("battery_profile", "quiet"))
+                    if self.power_source == "battery"
+                    else self.ac_profile
+                )
+                self.curves.set_profile(target)
+            self.sleep_state = "awake"
+            self._needs_immediate_step = True
+        self._wake_loop()
+
+    def _refresh_power_source_locked(self, now: float) -> None:
+        if (now - self._last_power_check_at) < 10.0:
+            return
+        self._last_power_check_at = now
+        next_src = read_power_source(self.hw.sysfs_root)
+        if next_src != self.power_source:
+            self.power_source = next_src
+            self._session_battery_override = False
+            if self.power_cfg.get("battery_auto_profile_enabled") and not self.manual_override:
+                target = (
+                    str(self.power_cfg.get("battery_profile", "quiet"))
+                    if next_src == "battery"
+                    else self.ac_profile
+                )
+                self.curves.set_profile(target)
+                self._needs_immediate_step = True
+
+    def compute_control_interval(self, now: Optional[float] = None) -> float:
+        ts = time.monotonic() if now is None else float(now)
+        if self.sleep_state == "sleeping":
+            return 30.0
+        temp = float((self._last_temps or {}).get("control_temp", 0.0))
+        delta = abs(temp - self._prev_control_temp) if self._prev_control_temp is not None else 99.0
+        crit = float(self.alerts_cfg.get("crit_temp_threshold", 84.0))
+        on_battery = self.power_source == "battery"
+        if self.curves.emergency_active or temp >= (crit - 10.0) or delta >= 2.0:
+            return 1.0
+        if self._current_mode() == "firmware" and temp < (crit - 15.0):
+            return 4.0 if on_battery else 3.0
+        if temp < 58.0 and delta < 1.5:
+            if on_battery:
+                return 2.5
+            return 1.0 if (ts - self._last_full_status_at) < 5.0 else 1.5
+        return 1.5 if on_battery else 1.0
 
     def _setup_socket(self) -> None:
         sock_dir = os.path.dirname(self.socket_path)
@@ -208,7 +321,19 @@ class FanDaemon:
 
             with self._lock:
                 if action == "status":
-                    return json.dumps({"status": "ok", "data": self._build_status(authorized)})
+                    include_sensors = bool(req.get("include_sensors", True))
+                    include_history = bool(req.get("include_history", True))
+                    include_conflicts = bool(req.get("include_conflicts", True))
+                    data_obj = self._build_status(
+                        authorized,
+                        include_sensors=include_sensors,
+                        include_history=include_history,
+                        include_conflicts=include_conflicts,
+                    )
+                    return json.dumps({"status": "ok", "data": data_obj})
+
+                if action == "summary":
+                    return json.dumps({"status": "ok", "summary": self._build_summary(authorized)})
 
                 if action == "get_history":
                     return json.dumps({"status": "ok", "history": list(self.history)})
@@ -219,7 +344,12 @@ class FanDaemon:
                         return json.dumps({"status": "error", "message": f"Invalid profile: {profile}"})
                     self.curves.set_profile(profile)
                     self.manual_override.clear()
-                    self.config_mgr.set("active_profile", profile)
+                    if self.power_cfg.get("battery_auto_profile_enabled") and self.power_source == "battery":
+                        self._session_battery_override = True
+                    else:
+                        self.ac_profile = profile
+                        self._session_battery_override = False
+                        self.config_mgr.set("active_profile", profile)
                     self._control_step()
                     return json.dumps(
                         {
@@ -234,6 +364,7 @@ class FanDaemon:
                     if not isinstance(source, str) or not source:
                         return json.dumps({"status": "error", "message": "Invalid sensor source"})
                     self.sensor_source = source
+                    self._last_all_sensors_temps = None
                     self.config_mgr.set("sensor_source", source)
                     self._control_step()
                     return json.dumps({"status": "ok", "sensor_source": self.sensor_source})
@@ -249,8 +380,14 @@ class FanDaemon:
                         )
                     self.manual_override.clear()
                     saved_pts = [[t, p] for t, p in self.curves.custom_points]
-                    self.config_mgr.set("custom_curve", saved_pts, auto_save=False)
-                    self.config_mgr.set("active_profile", "custom", auto_save=True)
+                    if self.power_cfg.get("battery_auto_profile_enabled") and self.power_source == "battery":
+                        self._session_battery_override = True
+                        self.config_mgr.set("custom_curve", saved_pts, auto_save=True)
+                    else:
+                        self.ac_profile = "custom"
+                        self._session_battery_override = False
+                        self.config_mgr.set("custom_curve", saved_pts, auto_save=False)
+                        self.config_mgr.set("active_profile", "custom", auto_save=True)
                     self._control_step()
                     return json.dumps({"status": "ok", "active_profile": "custom"})
 
@@ -282,6 +419,37 @@ class FanDaemon:
                     self.config_mgr.set("alerts", self.alerts_cfg)
                     return json.dumps({"status": "ok", "alerts": self.alerts_cfg})
 
+                if action == "set_power":
+                    power = req.get("power")
+                    if not isinstance(power, dict):
+                        return json.dumps({"status": "error", "message": "Invalid power payload"})
+                    if "battery_profile" in power:
+                        bprof = power["battery_profile"]
+                        if not isinstance(bprof, str) or bprof not in VALID_PROFILES:
+                            return json.dumps({"status": "error", "message": f"Invalid battery profile: {bprof}"})
+                        self.power_cfg["battery_profile"] = bprof
+                    if "battery_auto_profile_enabled" in power:
+                        self.power_cfg["battery_auto_profile_enabled"] = bool(power["battery_auto_profile_enabled"])
+                    self.config_mgr.set("active_profile", self.ac_profile, auto_save=False)
+                    self.config_mgr.set("power", self.power_cfg, auto_save=True)
+                    self._session_battery_override = False
+                    if self.power_source == "battery" and not self.manual_override:
+                        target = (
+                            str(self.power_cfg.get("battery_profile", "quiet"))
+                            if self.power_cfg.get("battery_auto_profile_enabled")
+                            else self.ac_profile
+                        )
+                        self.curves.set_profile(target)
+                        self._control_step()
+                    return json.dumps(
+                        {
+                            "status": "ok",
+                            "active_profile": self.curves.active_profile,
+                            "mode": self._current_mode(),
+                            "power": dict(self.power_cfg),
+                        }
+                    )
+
                 if action == "set_manual":
                     fan_id = req.get("fan_id") or "all"
                     rpm = req.get("rpm")
@@ -306,7 +474,12 @@ class FanDaemon:
                 if action == "reset_auto":
                     self.manual_override.clear()
                     self.curves.set_profile("firmware")
-                    self.config_mgr.set("active_profile", "firmware")
+                    if self.power_cfg.get("battery_auto_profile_enabled") and self.power_source == "battery":
+                        self._session_battery_override = True
+                    else:
+                        self.ac_profile = "firmware"
+                        self._session_battery_override = False
+                        self.config_mgr.set("active_profile", "firmware")
                     self._control_step()
                     return json.dumps({"status": "ok", "mode": "firmware", "active_profile": "firmware"})
 
@@ -315,10 +488,37 @@ class FanDaemon:
         except Exception as e:
             return json.dumps({"status": "error", "message": str(e)})
 
-    def _build_status(self, authorized: bool) -> Dict[str, Any]:
-        temps = self.hw.get_temperatures(source=self.sensor_source)
-        fans = self.hw.get_fan_statuses()
-        conflicts = self.hw.check_conflicting_services()
+    def _build_status(
+        self,
+        authorized: bool,
+        include_sensors: bool = True,
+        include_history: bool = True,
+        include_conflicts: bool = True,
+    ) -> Dict[str, Any]:
+        now = time.monotonic()
+        if include_sensors or include_history:
+            self._last_full_status_at = now
+
+        if include_sensors:
+            if self._last_all_sensors_temps is not None and (now - self._last_all_sensors_at) < 1.0:
+                temps = self._last_all_sensors_temps
+            else:
+                temps = self.hw.get_temperatures(source=self.sensor_source, include_all_sensors=True)
+                self._last_all_sensors_temps = temps
+                self._last_all_sensors_at = now
+        elif self._last_temps is not None:
+            temps = self._last_temps
+        else:
+            temps = self.hw.get_temperatures(source=self.sensor_source, include_all_sensors=False)
+            self._last_temps = temps
+
+        if self._last_fans:
+            fans = self._last_fans
+        else:
+            fans = self.hw.get_fan_statuses()
+            self._last_fans = fans
+
+        conflicts = self.hw.check_conflicting_services() if include_conflicts else []
 
         primary_fan = fans[0] if fans else None
         target_pct = self.curves.last_target_pct
@@ -335,6 +535,14 @@ class FanDaemon:
             "daemon_connected": True,
             "authorized": authorized,
             "mode": self._current_mode(),
+            "power_source": self.power_source,
+            "sleep_state": self.sleep_state,
+            "power": {
+                "battery_auto_profile_enabled": bool(self.power_cfg.get("battery_auto_profile_enabled", False)),
+                "battery_profile": str(self.power_cfg.get("battery_profile", "quiet")),
+                "ac_profile": self.ac_profile,
+                "auto_profile_active": self._auto_profile_active(),
+            },
             "temperatures": temps,
             "fans": fans,
             "sensor_source": self.sensor_source,
@@ -347,7 +555,36 @@ class FanDaemon:
             "can_control": any(f["can_write"] for f in fans),
             "alerts": dict(self.alerts_cfg),
             "active_alerts": list(self.active_alerts),
-            "history": list(self.history),
+            "history": list(self.history) if include_history else [],
+        }
+
+    def _build_summary(self, authorized: bool) -> Dict[str, Any]:
+        if self._last_temps is not None:
+            temps = self._last_temps
+        else:
+            temps = self.hw.get_temperatures(source=self.sensor_source, include_all_sensors=False)
+            self._last_temps = temps
+
+        if self._last_fans:
+            fans = self._last_fans
+        else:
+            fans = self.hw.get_fan_statuses()
+            self._last_fans = fans
+
+        return {
+            "daemon_connected": True,
+            "authorized": authorized,
+            "mode": self._current_mode(),
+            "active_profile": self.curves.active_profile,
+            "power_source": self.power_source,
+            "sleep_state": self.sleep_state,
+            "auto_profile_active": self._auto_profile_active(),
+            "control_temp": temps.get("control_temp", 0.0),
+            "cpu_temp": temps.get("cpu_temp", 0.0),
+            "gpu_temps": temps.get("gpu_temps", []),
+            "fans": fans,
+            "manual_overrides": dict(self.manual_override),
+            "active_alerts": list(self.active_alerts),
         }
 
     def _check_safety_alerts(self, temps: Dict[str, Any], fans: List[Dict[str, Any]]) -> None:
@@ -411,7 +648,12 @@ class FanDaemon:
         self.active_alerts = new_alerts
 
     def _control_step(self, now: Optional[float] = None) -> None:
-        temps = self.hw.get_temperatures(source=self.sensor_source)
+        if self.sleep_state == "sleeping":
+            return
+        temps = self.hw.get_temperatures(source=self.sensor_source, include_all_sensors=False)
+        if self._last_temps is not None:
+            self._prev_control_temp = float(self._last_temps.get("control_temp", 0.0))
+        self._last_temps = temps
         control_temp = float(temps.get("control_temp", 0.0))
 
         curve_pct = self.curves.evaluate(control_temp, now=now)
@@ -436,6 +678,7 @@ class FanDaemon:
                 self.last_fan_targets_rpm[fan_id] = percent_to_rpm(curve_pct, fan["min_rpm"], fan["max_rpm"])
 
         fans = self.hw.get_fan_statuses()
+        self._last_fans = fans
         self._check_safety_alerts(temps, fans)
 
         primary_fan = fans[0] if fans else {}
@@ -492,10 +735,35 @@ class FanDaemon:
             except OSError:
                 pass
 
-    def run(self) -> None:
+    def _setup_wake_pipe(self) -> None:
+        if self._wake_r is not None:
+            return
+        r_fd, w_fd = os.pipe()
+        os.set_blocking(r_fd, False)
+        os.set_blocking(w_fd, False)
+        self._wake_r = r_fd
+        self._wake_w = w_fd
+
+    def _drain_wake_pipe(self) -> None:
+        if self._wake_r is None:
+            return
+        try:
+            while os.read(self._wake_r, 64):
+                pass
+        except BlockingIOError:
+            pass
+        except OSError:
+            pass
+
+    def run(self, enable_sleep_monitor: bool = True) -> None:
         self.running = True
         try:
+            self._setup_wake_pipe()
             self._setup_socket()
+
+            if enable_sleep_monitor and sys.platform == "linux":
+                self._sleep_monitor = SystemSleepMonitor(self.on_will_sleep, self.on_did_wake)
+                self._sleep_monitor.start()
 
             if threading.current_thread() is threading.main_thread():
                 def _handle_exit(_sig: int, _frame: Any) -> None:
@@ -506,25 +774,52 @@ class FanDaemon:
 
             print(f"[Daemon] Active on {self.socket_path} (profile={self.curves.active_profile})")
             last_control_time = 0.0
+            last_wall_time = time.time()
+            last_mono_time = time.monotonic()
 
             while self.running:
+                wall_now = time.time()
                 now = time.monotonic()
-                if now - last_control_time >= 1.0:
+                if (wall_now - last_wall_time) - (now - last_mono_time) > 10.0:
+                    if self.sleep_state == "awake":
+                        self.on_did_wake()
+                last_wall_time = wall_now
+                last_mono_time = now
+
+                with self._lock:
+                    self._refresh_power_source_locked(now)
+                    sleeping = self.sleep_state == "sleeping"
+                    immediate = self._needs_immediate_step
+                    interval = self.compute_control_interval(now=now)
+
+                if not sleeping and (immediate or last_control_time == 0.0 or (now - last_control_time) >= interval):
                     try:
                         with self._lock:
                             self._control_step(now=now)
+                            self._needs_immediate_step = False
                     except Exception as e:
                         print(f"[Daemon] Control step error: {e}", file=sys.stderr)
                     last_control_time = now
 
                 if self.server_sock is None:
                     break
+
+                with self._lock:
+                    next_interval = self.compute_control_interval(now=time.monotonic())
+                remaining = max(0.05, min(30.0, (last_control_time + next_interval) - time.monotonic()))
+                watch_fds: List[Any] = [self.server_sock]
+                if self._wake_r is not None:
+                    watch_fds.append(self._wake_r)
+
                 try:
-                    readable, _, _ = select.select([self.server_sock], [], [], 0.2)
+                    readable, _, _ = select.select(watch_fds, [], [], remaining)
                 except (InterruptedError, OSError):
                     continue
 
                 for s in readable:
+                    if s == self._wake_r:
+                        self._drain_wake_pipe()
+                        continue
                     try:
                         conn, _ = s.accept()
                     except OSError:
@@ -534,14 +829,28 @@ class FanDaemon:
             self.stop()
 
     def stop(self) -> None:
-        if not self.running and self.server_sock is None:
+        if not self._running and self.server_sock is None and self._wake_r is None:
             return
         print("[Daemon] Stopping and restoring hardware firmware fan control...")
-        self.running = False
+        self._running = False
+        if self._sleep_monitor is not None:
+            try:
+                self._sleep_monitor.stop()
+            except Exception:
+                pass
+            self._sleep_monitor = None
         try:
             self.hw.restore_failsafe()
         except Exception:
             pass
+        for fd_attr in ("_wake_r", "_wake_w"):
+            fd = getattr(self, fd_attr, None)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                setattr(self, fd_attr, None)
         if self.server_sock is not None:
             try:
                 self.server_sock.close()

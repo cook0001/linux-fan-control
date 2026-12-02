@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -13,11 +14,23 @@ from pathlib import Path
 from unittest import mock
 
 from fancontrol.cli import format_status, main as cli_main
-from fancontrol.client import FanClient
+from fancontrol.client import FanClient, candidate_sockets
 from fancontrol.config import CONFIG_VERSION, DEFAULT_CONFIG, ConfigManager, migrate_config_data
 from fancontrol.curves import FanCurveManager, percent_to_rpm, rpm_to_percent
 from fancontrol.daemon import FanDaemon, get_peer_uid
 from fancontrol.hardware import HardwareManager
+from fancontrol.power import read_power_source
+from fancontrol.updater import (
+    UpdatePreferences,
+    build_install_command,
+    check_for_updates,
+    download_and_verify_package,
+    is_allowed_url,
+    parse_latest_release,
+    parse_semver,
+    parse_sha256sums,
+    sha256_file,
+)
 
 FIXTURES_PATH = Path(__file__).parent / "fixtures" / "curve_vectors.json"
 
@@ -308,6 +321,275 @@ class TestDaemonClientIntegration(unittest.TestCase):
             self.assertEqual(rc, 0)
             payload = json.loads(mock_print.call_args[0][0])
             self.assertFalse(payload["daemon_connected"])
+
+
+class TestLaptopPowerSleepAndEfficiency(unittest.TestCase):
+    def test_explicit_socket_isolation_and_summary_selective_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sysfs = Path(tmp) / "sys"
+            build_fake_sysfs(sysfs)
+            sock_path = os.path.join(tmp, "daemon.sock")
+            cfg_path = os.path.join(tmp, "config.json")
+            missing_sock = os.path.join(tmp, "missing.sock")
+            self.assertEqual(candidate_sockets(missing_sock), [missing_sock])
+
+            hw = HardwareManager(sysfs_root=str(sysfs))
+            daemon = FanDaemon(socket_path=sock_path, config_path=cfg_path, hardware=hw)
+            daemon._control_step(now=10.0)
+
+            summary_resp = json.loads(daemon._handle_request(json.dumps({"action": "summary"}), authorized=True))
+            self.assertEqual(summary_resp["status"], "ok")
+            self.assertEqual(summary_resp["summary"]["active_profile"], "balanced")
+            self.assertEqual(summary_resp["summary"]["control_temp"], 62.0)
+
+            compact_resp = json.loads(
+                daemon._handle_request(
+                    json.dumps(
+                        {
+                            "action": "status",
+                            "include_sensors": False,
+                            "include_history": False,
+                            "include_conflicts": False,
+                        }
+                    ),
+                    authorized=True,
+                )
+            )
+            data = compact_resp["data"]
+            self.assertEqual(data["temperatures"]["sensors"], [])
+            self.assertEqual(data["history"], [])
+            self.assertEqual(data["conflicts"], [])
+
+    def test_d3cold_suspended_gpu_skipped_and_write_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sysfs = Path(tmp) / "sys"
+            build_fake_sysfs(sysfs)
+            pwr = sysfs / "class" / "hwmon" / "hwmon1" / "device" / "power"
+            pwr.mkdir(parents=True)
+            (pwr / "runtime_status").write_text("suspended\n")
+
+            hw = HardwareManager(sysfs_root=str(sysfs))
+            temps_suspended = hw.get_temperatures(source="max", include_all_sensors=True)
+            self.assertEqual(temps_suspended["gpu_temps"], [])
+
+            (pwr / "runtime_status").write_text("active\n")
+            temps_active = hw.get_temperatures(source="max", include_all_sensors=True)
+            self.assertEqual(len(temps_active["gpu_temps"]), 1)
+            self.assertEqual(temps_active["gpu_temps"][0]["temp"], 54.0)
+
+            # Write deduplication skips redundant sysfs writes until cache invalidated
+            with mock.patch.object(hw, "_write_file", wraps=hw._write_file) as spy_write:
+                self.assertTrue(hw.set_fan_percent("applesmc_fan1", 50.0))
+                first_calls = spy_write.call_count
+                self.assertGreater(first_calls, 0)
+                self.assertTrue(hw.set_fan_percent("applesmc_fan1", 50.0))
+                self.assertEqual(spy_write.call_count, first_calls)
+                hw.invalidate_write_cache()
+                self.assertTrue(hw.set_fan_percent("applesmc_fan1", 50.0))
+                self.assertGreater(spy_write.call_count, first_calls)
+
+    def test_power_source_sleep_wake_and_battery_auto_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sysfs = Path(tmp) / "sys"
+            build_fake_sysfs(sysfs)
+            self.assertEqual(read_power_source(str(sysfs)), "ac")
+
+            ac_dir = sysfs / "class" / "power_supply" / "ADP1"
+            ac_dir.mkdir(parents=True)
+            (ac_dir / "type").write_text("Mains\n")
+            (ac_dir / "online").write_text("1\n")
+            self.assertEqual(read_power_source(str(sysfs)), "ac")
+
+            (ac_dir / "online").write_text("0\n")
+            self.assertEqual(read_power_source(str(sysfs)), "battery")
+
+            sock_path = os.path.join(tmp, "daemon.sock")
+            cfg_path = os.path.join(tmp, "config.json")
+            (ac_dir / "online").write_text("1\n")
+            (sysfs / "class" / "hwmon" / "hwmon0" / "temp1_input").write_text("48000\n")
+
+            hw = HardwareManager(sysfs_root=str(sysfs))
+            daemon = FanDaemon(socket_path=sock_path, config_path=cfg_path, hardware=hw)
+            daemon._control_step(now=10.0)
+            daemon._control_step(now=11.0)
+            self.assertEqual(daemon.compute_control_interval(now=11.0), 1.5)
+
+            resp = json.loads(
+                daemon._handle_request(
+                    json.dumps(
+                        {
+                            "action": "set_power",
+                            "power": {"battery_auto_profile_enabled": True, "battery_profile": "quiet"},
+                        }
+                    ),
+                    authorized=True,
+                )
+            )
+            self.assertEqual(resp["status"], "ok")
+
+            # Unplug AC -> switches to quiet
+            (ac_dir / "online").write_text("0\n")
+            with daemon._lock:
+                daemon._refresh_power_source_locked(now=25.0)
+            self.assertEqual(daemon.power_source, "battery")
+            self.assertEqual(daemon.curves.active_profile, "quiet")
+            self.assertEqual(daemon.compute_control_interval(now=25.0), 2.5)
+
+            # Plug AC back in -> restores balanced
+            (ac_dir / "online").write_text("1\n")
+            with daemon._lock:
+                daemon._refresh_power_source_locked(now=40.0)
+            self.assertEqual(daemon.power_source, "ac")
+            self.assertEqual(daemon.curves.active_profile, "balanced")
+
+            # Sleep restores firmware auto and pauses control ticks
+            daemon.on_will_sleep()
+            self.assertEqual(daemon.sleep_state, "sleeping")
+            self.assertEqual(
+                (sysfs / "devices/platform/applesmc.768/fan1_manual").read_text().strip(),
+                "0",
+            )
+            self.assertEqual(daemon.compute_control_interval(now=45.0), 30.0)
+
+            with mock.patch.object(daemon.curves, "evaluate") as spy_eval:
+                daemon._control_step(now=46.0)
+                spy_eval.assert_not_called()
+
+            # Wake clears stale curve history and resumes active curve
+            daemon.curves.temp_history.append((1.0, 99.0))
+            daemon.on_did_wake()
+            self.assertEqual(daemon.sleep_state, "awake")
+            self.assertEqual(len(daemon.curves.temp_history), 0)
+            daemon._control_step(now=50.0)
+            self.assertEqual(
+                (sysfs / "devices/platform/applesmc.768/fan1_manual").read_text().strip(),
+                "1",
+            )
+
+
+class TestUpdater(unittest.TestCase):
+    def test_semver_url_allowlist_and_release_parsing(self) -> None:
+        self.assertEqual(parse_semver("v2.1.0"), (2, 1, 0))
+        self.assertIsNone(parse_semver("v2.1.0-beta1"))
+        self.assertTrue(parse_semver("v2.1.0") > parse_semver("2.0.0"))  # type: ignore[operator]
+
+        self.assertTrue(is_allowed_url("https://api.github.com/repos/cook0001/linux-fan-control/releases/latest"))
+        self.assertTrue(is_allowed_url("https://objects.githubusercontent.com/pkg.deb"))
+        self.assertFalse(is_allowed_url("http://github.com/cook0001/linux-fan-control"))
+        self.assertFalse(is_allowed_url("https://evil.example.org/pkg.deb"))
+
+        payload = {
+            "tag_name": "v2.1.0",
+            "draft": False,
+            "prerelease": False,
+            "html_url": "https://github.com/cook0001/linux-fan-control/releases/tag/v2.1.0",
+            "body": "Power and standby improvements.",
+            "assets": [
+                {
+                    "name": "linux-fan-control_2.1.0_all.deb",
+                    "browser_download_url": "https://github.com/cook0001/linux-fan-control/releases/download/v2.1.0/linux-fan-control_2.1.0_all.deb",
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/cook0001/linux-fan-control/releases/download/v2.1.0/SHA256SUMS.txt",
+                },
+            ],
+        }
+        res = parse_latest_release(payload, current_version="2.0.0", install_method="deb")
+        self.assertEqual(res["status"], "update_available")
+        self.assertEqual(res["latest_version"], "2.1.0")
+        self.assertEqual(res["asset_name"], "linux-fan-control_2.1.0_all.deb")
+        self.assertIsNotNone(res["checksums_url"])
+
+        pre = dict(payload, prerelease=True)
+        self.assertEqual(parse_latest_release(pre, current_version="2.0.0", install_method="deb")["status"], "up_to_date")
+
+        snap_res = check_for_updates(current_version="2.0.0", install_method="snap")
+        self.assertEqual(snap_res["status"], "managed_by_snap")
+
+    def test_download_sha256_verification_and_preferences(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pref_path = os.path.join(tmp, "updater.json")
+            prefs = UpdatePreferences(path=pref_path)
+            self.assertFalse(prefs.auto_check_enabled)
+            self.assertFalse(prefs.should_run_auto_check(now=1000.0))
+            prefs.auto_check_enabled = True
+            prefs.last_checked_at = 1000.0
+            prefs.skipped_version = "2.1.0"
+            self.assertTrue(prefs.save())
+
+            reloaded = UpdatePreferences(path=pref_path)
+            self.assertTrue(reloaded.auto_check_enabled)
+            self.assertEqual(reloaded.skipped_version, "2.1.0")
+            self.assertFalse(reloaded.should_run_auto_check(now=4000.0))
+            self.assertTrue(reloaded.should_run_auto_check(now=90000.0))
+
+            pkg_bytes = b"fake-deb-contents-for-sha256"
+            digest = hashlib.sha256(pkg_bytes).hexdigest()
+            sums_bytes = f"{digest}  linux-fan-control_2.1.0_all.deb\n".encode("utf-8")
+            self.assertEqual(parse_sha256sums(sums_bytes.decode("utf-8"))["linux-fan-control_2.1.0_all.deb"], digest)
+
+            release = {
+                "asset_name": "linux-fan-control_2.1.0_all.deb",
+                "asset_url": "https://github.com/cook0001/linux-fan-control/releases/download/v2.1.0/linux-fan-control_2.1.0_all.deb",
+                "checksums_url": "https://github.com/cook0001/linux-fan-control/releases/download/v2.1.0/SHA256SUMS.txt",
+            }
+
+            class _FakeResp:
+                def __init__(self, data: bytes) -> None:
+                    self._data = data
+                    self._offset = 0
+                    self.status = 200
+
+                def read(self, n: int = -1) -> bytes:
+                    if n is None or n < 0:
+                        chunk = self._data[self._offset :]
+                        self._offset = len(self._data)
+                        return chunk
+                    chunk = self._data[self._offset : self._offset + n]
+                    self._offset += len(chunk)
+                    return chunk
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_args):
+                    return False
+
+            def _fake_urlopen_good(req, timeout=15.0):
+                if req.full_url.endswith("SHA256SUMS.txt"):
+                    return _FakeResp(sums_bytes)
+                return _FakeResp(pkg_bytes)
+
+            dest_dir = os.path.join(tmp, "dl")
+            with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen_good):
+                out_path = download_and_verify_package(release, dest_dir=dest_dir)
+            self.assertTrue(os.path.isfile(out_path))
+            self.assertEqual(sha256_file(out_path), digest)
+            cmd = build_install_command(out_path, "deb")
+            self.assertIsNotNone(cmd)
+            self.assertEqual(cmd[0], "pkexec")
+
+            # Mismatch must fail-closed and remove staging file
+            bad_sums = ("0" * 64 + "  linux-fan-control_2.1.0_all.deb\n").encode("utf-8")
+
+            def _fake_urlopen_bad(req, timeout=15.0):
+                if req.full_url.endswith("SHA256SUMS.txt"):
+                    return _FakeResp(bad_sums)
+                return _FakeResp(pkg_bytes)
+
+            with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen_bad):
+                with self.assertRaises(ValueError):
+                    download_and_verify_package(release, dest_dir=dest_dir)
+            self.assertEqual(os.listdir(dest_dir), [])
+
+    def test_cli_check_update_json(self) -> None:
+        fake_res = {"status": "up_to_date", "current_version": "2.0.0"}
+        with mock.patch("fancontrol.cli.check_for_updates", return_value=fake_res), mock.patch("builtins.print") as mp:
+            rc = cli_main(["check-update", "--json"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(mp.call_args[0][0])
+        self.assertEqual(parsed["status"], "up_to_date")
 
 
 if __name__ == "__main__":

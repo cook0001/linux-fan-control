@@ -6,14 +6,14 @@ import os
 import shutil
 import subprocess
 import sys
-import threading
-from typing import Any, Dict
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, Optional
 
 import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
-from gi.repository import AyatanaAppIndicator3, GLib, Gtk
+from gi.repository import AyatanaAppIndicator3, Gio, GLib, Gtk
 
 from .client import FanClient
 
@@ -23,6 +23,16 @@ class FanTrayIndicator:
         self.client = FanClient()
         self._updating_ui = False
         self._poll_in_flight = False
+        self._executor = ThreadPoolExecutor(max_workers=1)
+        self._timer_id: Optional[int] = None
+        self._current_interval: Optional[int] = None
+        self._power_source: str = "ac"
+        self._is_sleeping: bool = False
+        self._is_locked: bool = False
+        self._label_cache: Dict[str, str] = {}
+        self._sys_bus: Any = None
+        self._sess_bus: Any = None
+        self._subs: list = []
 
         self.indicator = AyatanaAppIndicator3.Indicator.new(
             "linux-fan-control-indicator",
@@ -48,8 +58,9 @@ class FanTrayIndicator:
         self._build_menu()
         self.indicator.set_menu(self.menu)
 
+        self._register_dbus_monitors()
         self._trigger_refresh()
-        GLib.timeout_add_seconds(2, self._on_timer)
+        self._reschedule_timer()
 
     def _build_menu(self) -> None:
         item_open = Gtk.MenuItem(label="Open Fan Control")
@@ -97,18 +108,96 @@ class FanTrayIndicator:
         self.menu.append(Gtk.SeparatorMenuItem())
 
         item_quit = Gtk.MenuItem(label="Quit Indicator")
-        item_quit.connect("activate", lambda _w: Gtk.main_quit())
+        item_quit.connect("activate", self._on_quit)
         self.menu.append(item_quit)
         self.menu.show_all()
+
+    def _on_quit(self, _widget: Any) -> None:
+        if self._timer_id is not None:
+            GLib.source_remove(self._timer_id)
+            self._timer_id = None
+        for bus, sub_id in self._subs:
+            try:
+                bus.signal_unsubscribe(sub_id)
+            except Exception:
+                pass
+        self._subs.clear()
+        self._executor.shutdown(wait=False)
+        Gtk.main_quit()
+
+    def _register_dbus_monitors(self) -> None:
+        try:
+            self._sys_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+            def _on_sleep(_c: Any, _s: Any, _p: str, _i: str, _sig: str, params: Any) -> None:
+                try:
+                    sleeping = bool(params.unpack()[0])
+                except Exception:
+                    return
+                self._is_sleeping = sleeping
+                self._reschedule_timer()
+                if not sleeping and not self._is_locked:
+                    self._trigger_refresh()
+
+            sub = self._sys_bus.signal_subscribe(
+                "org.freedesktop.login1",
+                "org.freedesktop.login1.Manager",
+                "PrepareForSleep",
+                "/org/freedesktop/login1",
+                None,
+                Gio.DBusSignalFlags.NONE,
+                _on_sleep,
+            )
+            self._subs.append((self._sys_bus, sub))
+        except Exception:
+            pass
+
+        try:
+            self._sess_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+            def _on_lock(_c: Any, _s: Any, _p: str, _i: str, _sig: str, params: Any) -> None:
+                try:
+                    locked = bool(params.unpack()[0])
+                except Exception:
+                    return
+                self._is_locked = locked
+                self._reschedule_timer()
+                if not locked and not self._is_sleeping:
+                    self._trigger_refresh()
+
+            sub = self._sess_bus.signal_subscribe(
+                "org.gnome.ScreenSaver",
+                "org.gnome.ScreenSaver",
+                "ActiveChanged",
+                "/org/gnome/ScreenSaver",
+                None,
+                Gio.DBusSignalFlags.NONE,
+                _on_lock,
+            )
+            self._subs.append((self._sess_bus, sub))
+        except Exception:
+            pass
+
+    def _desired_interval(self) -> Optional[int]:
+        if self._is_sleeping or self._is_locked:
+            return None
+        return 5 if self._power_source == "battery" else 3
+
+    def _reschedule_timer(self) -> None:
+        interval = self._desired_interval()
+        if interval == self._current_interval:
+            return
+        if self._timer_id is not None:
+            GLib.source_remove(self._timer_id)
+            self._timer_id = None
+        self._current_interval = interval
+        if interval is not None:
+            self._timer_id = GLib.timeout_add_seconds(interval, self._on_timer)
 
     def _make_profile_toggled(self, profile_name: str):
         def _handler(item: Gtk.RadioMenuItem) -> None:
             if item.get_active() and not self._updating_ui:
-                threading.Thread(
-                    target=self.client.set_profile,
-                    args=(profile_name,),
-                    daemon=True,
-                ).start()
+                self._executor.submit(self.client.set_profile, profile_name)
 
         return _handler
 
@@ -133,47 +222,66 @@ class FanTrayIndicator:
         return True
 
     def _trigger_refresh(self) -> None:
-        if self._poll_in_flight:
+        if self._poll_in_flight or self._is_sleeping or self._is_locked:
             return
         self._poll_in_flight = True
 
         def _worker() -> None:
-            status = self.client.get_status()
-            GLib.idle_add(self._apply_status, status)
+            summary = self.client.get_summary()
+            GLib.idle_add(self._apply_summary, summary)
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._executor.submit(_worker)
 
-    def _apply_status(self, status: Dict[str, Any]) -> bool:
+    def _set_cached_menu_label(self, key: str, widget: Gtk.MenuItem, text: str) -> None:
+        if self._label_cache.get(key) != text:
+            self._label_cache[key] = text
+            widget.set_label(text)
+
+    def _apply_summary(self, summary: Dict[str, Any]) -> bool:
         self._poll_in_flight = False
         try:
-            fans = status.get("fans", [])
+            self._power_source = str(summary.get("power_source", "ac"))
+            self._reschedule_timer()
+
+            fans = summary.get("fans", [])
             primary_fan = fans[0] if fans else {}
             rpm = primary_fan.get("current_rpm")
             target = primary_fan.get("target_rpm")
-            temps = status.get("temperatures", {})
-            ctrl_temp = float(temps.get("control_temp", 0.0))
-            cpu_temp = float(temps.get("cpu_temp", 0.0))
-            gpus = temps.get("gpu_temps", [])
+            ctrl_temp = float(summary.get("control_temp", 0.0))
+            cpu_temp = float(summary.get("cpu_temp", 0.0))
+            gpus = summary.get("gpu_temps", [])
 
             rpm_s = f"{rpm}" if rpm is not None else "--"
             tgt_s = f"{target}" if target is not None else "--"
-            self.indicator.set_label(f"{rpm_s} RPM  {ctrl_temp:.0f}°C", "9999 RPM  99°C")
+            ind_label = f"{rpm_s} RPM  {ctrl_temp:.0f}°C"
+            if self._label_cache.get("indicator") != ind_label:
+                self._label_cache["indicator"] = ind_label
+                self.indicator.set_label(ind_label, "9999 RPM  99°C")
 
             if len(fans) > 1:
-                summary = " | ".join(
+                fan_text = " | ".join(
                     f"{f.get('label', 'Fan')}: {f.get('current_rpm') if f.get('current_rpm') is not None else '--'} RPM"
                     for f in fans[:3]
                 )
-                self.item_fan_info.set_label(summary)
             else:
-                self.item_fan_info.set_label(f"Fan: {rpm_s} RPM (Target: {tgt_s} RPM)")
+                fan_text = f"Fan: {rpm_s} RPM (Target: {tgt_s} RPM)"
+            self._set_cached_menu_label("fan", self.item_fan_info, fan_text)
 
             gpu_part = f" | GPU: {gpus[0]['temp']:.0f}°C" if gpus else ""
-            self.item_temp_info.set_label(f"CPU: {cpu_temp:.0f}°C{gpu_part} (Control: {ctrl_temp:.0f}°C)")
+            self._set_cached_menu_label(
+                "temp",
+                self.item_temp_info,
+                f"CPU: {cpu_temp:.0f}°C{gpu_part} (Control: {ctrl_temp:.0f}°C)",
+            )
 
-            daemon_tag = "Active" if status.get("daemon_connected") else "Read-Only"
-            active_key = status.get("curve", {}).get("active_profile", "balanced")
-            self.item_daemon_info.set_label(f"Daemon: {daemon_tag} | Profile: {active_key.capitalize()}")
+            daemon_tag = "Active" if summary.get("daemon_connected") else "Read-Only"
+            active_key = summary.get("active_profile", "balanced")
+            pwr_tag = "Battery" if self._power_source == "battery" else "AC"
+            self._set_cached_menu_label(
+                "daemon",
+                self.item_daemon_info,
+                f"Daemon: {daemon_tag} ({pwr_tag}) | Profile: {active_key.capitalize()}",
+            )
 
             self._updating_ui = True
             if active_key in self.profile_radios:

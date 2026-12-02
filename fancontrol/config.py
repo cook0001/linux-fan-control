@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .curves import VALID_PROFILES
+
 CONFIG_VERSION = 2
 LEGACY_MIN_RPM = 790
 LEGACY_MAX_RPM = 1900
@@ -26,6 +28,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "enabled": True,
         "crit_temp_threshold": 84.0,
         "fan_stall_rpm": 250,
+    },
+    "power": {
+        "battery_auto_profile_enabled": False,
+        "battery_profile": "quiet",
     },
     "custom_curve": [
         [40.0, 5.0],
@@ -80,6 +86,13 @@ def migrate_config_data(
         for k, v in raw["alerts"].items():
             if k in merged["alerts"]:
                 merged["alerts"][k] = v
+
+    if isinstance(raw.get("power"), dict):
+        power_raw = raw["power"]
+        if "battery_auto_profile_enabled" in power_raw:
+            merged["power"]["battery_auto_profile_enabled"] = bool(power_raw["battery_auto_profile_enabled"])
+        if isinstance(power_raw.get("battery_profile"), str) and power_raw["battery_profile"] in VALID_PROFILES:
+            merged["power"]["battery_profile"] = power_raw["battery_profile"]
 
     if isinstance(raw.get("custom_curve"), list) and raw["custom_curve"]:
         span = max(1, max_rpm - min_rpm)

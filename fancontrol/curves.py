@@ -109,6 +109,10 @@ class FanCurveManager:
         self.last_eval_time = None
         self.emergency_active = False
 
+    def reset_for_wake(self) -> None:
+        self.reset_state()
+        self.temp_history.clear()
+
     def update_tuning(self, tuning: Dict[str, Any]) -> None:
         if "hysteresis_deadband" in tuning:
             self.hysteresis_deadband = clamp(float(tuning["hysteresis_deadband"]), 0.0, 20.0)

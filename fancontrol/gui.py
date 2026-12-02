@@ -6,18 +6,29 @@ import os
 import shutil
 import subprocess
 import sys
-import threading
+import time
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, GLib, Gtk
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
+from . import __version__
 from .charts import CurveChart, TelemetryChart
 from .client import FanClient
 from .curves import DEFAULT_PROFILES, percent_to_rpm
+from .updater import (
+    DEFAULT_RELEASES_PAGE,
+    UpdatePreferences,
+    build_install_command,
+    check_for_updates,
+    detect_install_method,
+    download_and_verify_package,
+)
 
 CUSTOM_CSS = """
 .hero-rpm-card {
@@ -95,13 +106,32 @@ class FanControlWindow(Adw.ApplicationWindow):
         self.set_size_request(520, 500)
 
         self.client = FanClient()
-        self.status: Dict[str, Any] = self.client.get_status()
+        self.status: Dict[str, Any] = self.client.get_status(
+            include_sensors=False, include_history=False, include_conflicts=True
+        )
         self.active_profile: str = self.status.get("curve", {}).get("active_profile", "balanced")
         self._syncing_ui: bool = False
         self._poll_in_flight: bool = False
         self._elevation_checks_left: int = 0
         self.local_history: List[Dict[str, Any]] = []
         self.last_alert_time: float = 0.0
+        self._executor = ThreadPoolExecutor(max_workers=1)
+        self._timer_id: Optional[int] = None
+        self._current_interval: Optional[int] = None
+        self._is_visible: bool = False
+        self._is_minimized: bool = False
+        self._is_focused: bool = True
+        self._is_sleeping: bool = False
+        self._sys_bus: Any = None
+        self._sleep_sub_id: Optional[int] = None
+        self._temp_label_cache: Dict[int, Tuple[str, str]] = {}
+
+        self.update_prefs = UpdatePreferences()
+        self._install_method: str = detect_install_method()
+        self._available_update: Optional[Dict[str, Any]] = None
+        self._update_dismissed: bool = False
+        self._update_busy: bool = False
+        self._banner_mode: str = "enable_control"
 
         self.primary_fan: Dict[str, Any] = self._extract_primary_fan(self.status)
         self.min_rpm: int = int(self.primary_fan.get("min_rpm", 790))
@@ -113,7 +143,14 @@ class FanControlWindow(Adw.ApplicationWindow):
         self._build_ui()
 
         Adw.StyleManager.get_default().connect("notify::dark", self._on_theme_changed)
-        GLib.timeout_add(1000, self._on_timer_tick)
+        self.connect("map", self._on_visibility_changed)
+        self.connect("unmap", self._on_visibility_changed)
+        self.connect("notify::is-active", self._on_focus_changed)
+        self.connect("realize", self._on_realize)
+        self.connect("close-request", self._on_close_request)
+        self._register_sleep_monitor()
+        self._reschedule_timer()
+        self._maybe_auto_check_updates()
 
     def _extract_primary_fan(self, status: Dict[str, Any]) -> Dict[str, Any]:
         fans = status.get("fans", [])
@@ -184,7 +221,7 @@ class FanControlWindow(Adw.ApplicationWindow):
         header.pack_end(refresh_btn)
 
         self.banner = Adw.Banner()
-        self.banner.connect("button-clicked", self._on_enable_control_clicked)
+        self.banner.connect("button-clicked", self._on_banner_clicked)
         toolbar_view.add_top_bar(self.banner)
 
         self.view_stack.add_titled_with_icon(
@@ -202,6 +239,7 @@ class FanControlWindow(Adw.ApplicationWindow):
         self.view_stack.add_titled_with_icon(
             self._create_sensors_page(), "sensors", "Sensors", "computer-symbolic"
         )
+        self.view_stack.connect("notify::visible-child-name", self._on_tab_changed)
 
         self._apply_status_to_ui()
 
@@ -524,6 +562,35 @@ class FanControlWindow(Adw.ApplicationWindow):
         self.spin_stall_rpm.set_value(float(alerts_data.get("fan_stall_rpm", 250)))
         alerts_group.add(self.spin_stall_rpm)
 
+        power_data = self.status.get("power", {})
+        power_group = Adw.PreferencesGroup(
+            title="Laptop Power",
+            description="Optional automatic profile switch when running on battery",
+        )
+        box.append(power_group)
+
+        self.switch_battery_auto = Adw.SwitchRow(
+            title="Switch Profile on Battery",
+            subtitle="Automatically switch profile when unplugged and restore AC profile when plugged in",
+        )
+        self.switch_battery_auto.set_active(bool(power_data.get("battery_auto_profile_enabled", False)))
+        power_group.add(self.switch_battery_auto)
+
+        self.battery_profile_keys: List[str] = [k for k, *_ in PROFILE_DEFS]
+        self.combo_battery_profile = Adw.ComboRow(
+            title="Battery Profile",
+            model=Gtk.StringList.new([title for _, title, *_ in PROFILE_DEFS]),
+        )
+        curr_bprof = str(power_data.get("battery_profile", "quiet"))
+        if curr_bprof in self.battery_profile_keys:
+            self.combo_battery_profile.set_selected(self.battery_profile_keys.index(curr_bprof))
+        self.combo_battery_profile.set_sensitive(self.switch_battery_auto.get_active())
+        self.switch_battery_auto.connect(
+            "notify::active",
+            lambda r, _p: self.combo_battery_profile.set_sensitive(r.get_active()),
+        )
+        power_group.add(self.combo_battery_profile)
+
         save_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, halign=Gtk.Align.CENTER)
         save_box.set_margin_top(8)
         save_btn = Gtk.Button()
@@ -532,7 +599,7 @@ class FanControlWindow(Adw.ApplicationWindow):
         save_btn.add_css_class("suggested-action")
         save_btn.connect("clicked", self._on_save_tuning_settings)
         save_box.append(save_btn)
-        alerts_group.add(save_box)
+        power_group.add(save_box)
 
         tray_group = Adw.PreferencesGroup(title="Top Panel Indicator")
         box.append(tray_group)
@@ -552,6 +619,36 @@ class FanControlWindow(Adw.ApplicationWindow):
         self.switch_autostart.set_active(self._is_autostart_enabled())
         self.switch_autostart.connect("notify::active", self._on_autostart_toggled)
         tray_group.add(self.switch_autostart)
+
+        update_group = Adw.PreferencesGroup(
+            title="Software Updates",
+            description="Non-forced GitHub Releases check (SHA-256 verified)",
+        )
+        box.append(update_group)
+
+        if self._install_method == "snap":
+            snap_row = Adw.ActionRow(
+                title=f"Current Version: v{__version__}",
+                subtitle="Updates are managed automatically by Snap (snapd).",
+            )
+            update_group.add(snap_row)
+        else:
+            self.switch_auto_update = Adw.SwitchRow(
+                title="Check for Updates Automatically",
+                subtitle="Opt-in check once every 24 hours while awake; never installs automatically",
+            )
+            self.switch_auto_update.set_active(self.update_prefs.auto_check_enabled)
+            self.switch_auto_update.connect("notify::active", self._on_auto_update_toggled)
+            update_group.add(self.switch_auto_update)
+
+            self.row_update_status = Adw.ActionRow(
+                title=f"Current Version: v{__version__}",
+                subtitle=f"Install method: {self._install_method}",
+            )
+            self.btn_check_update = Gtk.Button(label="Check for Updates", valign=Gtk.Align.CENTER)
+            self.btn_check_update.connect("clicked", lambda _b: self._trigger_update_check(user_initiated=True))
+            self.row_update_status.add_suffix(self.btn_check_update)
+            update_group.add(self.row_update_status)
 
         return scroll
 
@@ -660,11 +757,22 @@ class FanControlWindow(Adw.ApplicationWindow):
             "crit_temp_threshold": self.spin_crit_temp.get_value(),
             "fan_stall_rpm": int(self.spin_stall_rpm.get_value()),
         }
+        bprof_idx = self.combo_battery_profile.get_selected()
+        bprof = (
+            self.battery_profile_keys[bprof_idx]
+            if 0 <= bprof_idx < len(self.battery_profile_keys)
+            else "quiet"
+        )
+        power = {
+            "battery_auto_profile_enabled": self.switch_battery_auto.get_active(),
+            "battery_profile": bprof,
+        }
 
         def _work() -> bool:
             ok1 = self.client.set_tuning(tuning)
             ok2 = self.client.set_alerts(alerts)
-            return ok1 and ok2
+            ok3 = self.client.set_power(power)
+            return ok1 and ok2 and ok3
 
         self._run_client_mutation(_work)
 
@@ -713,18 +821,128 @@ class FanControlWindow(Adw.ApplicationWindow):
         fan_id = self._get_selected_manual_fan_id()
         self._run_client_mutation(lambda: self.client.set_manual_percent(fan_id, pct))
 
+    def _on_realize(self, *_args: Any) -> None:
+        surface = self.get_surface()
+        if surface is not None:
+            surface.connect("notify::state", self._on_surface_state_changed)
+
+    def _on_surface_state_changed(self, surface: Gdk.Surface, _param: Any) -> None:
+        try:
+            state = surface.get_state()
+            suspended = getattr(Gdk.ToplevelState, "SUSPENDED", 0)
+            minimized = bool(state & (Gdk.ToplevelState.MINIMIZED | suspended))
+        except Exception:
+            minimized = False
+        if minimized != self._is_minimized:
+            self._is_minimized = minimized
+            self._reschedule_timer()
+            if not minimized and not self._is_sleeping and self._is_visible:
+                self._trigger_async_refresh()
+
+    def _on_visibility_changed(self, *_args: Any) -> None:
+        visible = self.get_mapped()
+        if visible != self._is_visible:
+            self._is_visible = visible
+            self._reschedule_timer()
+            if visible and not self._is_minimized and not self._is_sleeping:
+                self._trigger_async_refresh()
+
+    def _on_focus_changed(self, *_args: Any) -> None:
+        focused = self.is_active()
+        if focused != self._is_focused:
+            self._is_focused = focused
+            self._reschedule_timer()
+
+    def _on_tab_changed(self, *_args: Any) -> None:
+        self._apply_status_to_ui()
+        visible = self.view_stack.get_visible_child_name()
+        if visible in ("sensors", "telemetry"):
+            self._trigger_async_refresh()
+
+    def _on_close_request(self, *_args: Any) -> bool:
+        if self._timer_id is not None:
+            GLib.source_remove(self._timer_id)
+            self._timer_id = None
+        if self._sys_bus is not None and self._sleep_sub_id is not None:
+            try:
+                self._sys_bus.signal_unsubscribe(self._sleep_sub_id)
+            except Exception:
+                pass
+            self._sleep_sub_id = None
+        self._executor.shutdown(wait=False)
+        return False
+
+    def _register_sleep_monitor(self) -> None:
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        except Exception:
+            return
+        self._sys_bus = bus
+
+        def _on_sleep(
+            _conn: Any,
+            _sender: Optional[str],
+            _path: str,
+            _iface: str,
+            _sig: str,
+            params: Any,
+        ) -> None:
+            try:
+                sleeping = bool(params.unpack()[0])
+            except Exception:
+                return
+            self._is_sleeping = sleeping
+            self._reschedule_timer()
+            if not sleeping and self._is_visible and not self._is_minimized:
+                self._trigger_async_refresh()
+
+        self._sleep_sub_id = bus.signal_subscribe(
+            "org.freedesktop.login1",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+            "/org/freedesktop/login1",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            _on_sleep,
+        )
+
+    def _desired_poll_interval(self) -> Optional[int]:
+        if not self._is_visible or self._is_minimized or self._is_sleeping:
+            return None
+        if not self._is_focused:
+            return 3
+        return 2 if self.status.get("power_source") == "battery" else 1
+
+    def _reschedule_timer(self) -> None:
+        interval = self._desired_poll_interval()
+        if interval == self._current_interval:
+            return
+        if self._timer_id is not None:
+            GLib.source_remove(self._timer_id)
+            self._timer_id = None
+        self._current_interval = interval
+        if interval is not None:
+            self._timer_id = GLib.timeout_add_seconds(interval, self._on_timer_tick)
+
     def _run_client_mutation(self, action, rebuild_editor: bool = False) -> None:
+        visible = self.view_stack.get_visible_child_name() or "dashboard"
+
         def _worker() -> None:
             ok = action()
             err = None if ok else self.client.last_error
-            status = self.client.get_status()
+            status = self.client.get_status(
+                include_sensors=(visible == "sensors"),
+                include_history=(visible == "telemetry"),
+                include_conflicts=True,
+            )
             GLib.idle_add(self._on_mutation_complete, status, err, rebuild_editor)
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._executor.submit(_worker)
 
     def _on_mutation_complete(self, status: Dict[str, Any], err: Optional[str], rebuild_editor: bool) -> bool:
         self.status = status
         self._apply_status_to_ui()
+        self._reschedule_timer()
         if rebuild_editor:
             self._populate_custom_editor()
         if err:
@@ -735,23 +953,30 @@ class FanControlWindow(Adw.ApplicationWindow):
 
     def _on_timer_tick(self) -> bool:
         self._trigger_async_refresh()
+        self._maybe_auto_check_updates()
         return True
 
     def _trigger_async_refresh(self) -> None:
-        if self._poll_in_flight:
+        if self._poll_in_flight or self._is_sleeping:
             return
         self._poll_in_flight = True
+        visible = self.view_stack.get_visible_child_name() or "dashboard"
 
         def _worker() -> None:
-            status = self.client.get_status()
+            status = self.client.get_status(
+                include_sensors=(visible == "sensors"),
+                include_history=(visible == "telemetry"),
+                include_conflicts=(visible == "dashboard"),
+            )
             GLib.idle_add(self._on_poll_complete, status)
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._executor.submit(_worker)
 
     def _on_poll_complete(self, status: Dict[str, Any]) -> bool:
         self._poll_in_flight = False
         self.status = status
         self._apply_status_to_ui()
+        self._reschedule_timer()
         return False
 
     def _apply_status_to_ui(self) -> None:
@@ -777,10 +1002,15 @@ class FanControlWindow(Adw.ApplicationWindow):
                     self.local_history.pop(0)
 
             self._update_banner()
-            self._update_dashboard()
-            self._update_curve_page()
-            self._update_telemetry_page()
-            self._update_sensors_page()
+            visible = self.view_stack.get_visible_child_name() or "dashboard"
+            if visible == "dashboard":
+                self._update_dashboard()
+            elif visible == "curve":
+                self._update_curve_page()
+            elif visible == "telemetry":
+                self._update_telemetry_page()
+            elif visible == "sensors":
+                self._update_sensors_page()
         finally:
             self._syncing_ui = False
 
@@ -789,6 +1019,7 @@ class FanControlWindow(Adw.ApplicationWindow):
         alerts = self.status.get("active_alerts", []) if alerts_enabled else []
         if alerts:
             alert = alerts[0]
+            self._banner_mode = "alert"
             self.banner.set_title(f"{alert.get('title')}: {alert.get('message')}")
             self.banner.set_button_label(None)
             self.banner.set_revealed(True)
@@ -800,19 +1031,199 @@ class FanControlWindow(Adw.ApplicationWindow):
         authorized = self.status.get("authorized", False)
 
         if conflicts:
+            self._banner_mode = "enable_control"
             self.banner.set_title(f"Conflicting fan service active: {', '.join(conflicts)}")
             self.banner.set_button_label("Enable Fan Control")
             self.banner.set_revealed(True)
         elif not daemon_connected:
+            self._banner_mode = "enable_control"
             self.banner.set_title("Fan daemon is not running. Displaying read-only sensor telemetry.")
             self.banner.set_button_label("Enable Fan Control")
             self.banner.set_revealed(True)
         elif not authorized:
+            self._banner_mode = "enable_control"
             self.banner.set_title("Connected read-only: your user is not authorized to change fan speeds.")
             self.banner.set_button_label("Enable Fan Control")
             self.banner.set_revealed(True)
+        elif self._available_update and not self._update_dismissed:
+            self._banner_mode = "update"
+            ver = self._available_update.get("latest_version", "")
+            self.banner.set_title(f"Linux Fan Control v{ver} is available.")
+            self.banner.set_button_label("Update")
+            self.banner.set_revealed(True)
         else:
             self.banner.set_revealed(False)
+
+    def _on_banner_clicked(self, banner: Adw.Banner) -> None:
+        if self._banner_mode == "update":
+            self._show_update_dialog()
+        else:
+            self._on_enable_control_clicked(banner)
+
+    def _on_auto_update_toggled(self, row: Adw.SwitchRow, _param: Any) -> None:
+        self.update_prefs.auto_check_enabled = row.get_active()
+        self.update_prefs.save()
+        if self.update_prefs.auto_check_enabled:
+            self._maybe_auto_check_updates()
+
+    def _maybe_auto_check_updates(self) -> None:
+        if self._install_method == "snap" or self._is_sleeping or self._update_busy:
+            return
+        if self.update_prefs.should_run_auto_check():
+            self._trigger_update_check(user_initiated=False)
+
+    def _trigger_update_check(self, user_initiated: bool) -> None:
+        if self._update_busy:
+            return
+        if not user_initiated and self._is_sleeping:
+            return
+        self._update_busy = True
+        if hasattr(self, "btn_check_update"):
+            self.btn_check_update.set_sensitive(False)
+        if user_initiated and hasattr(self, "row_update_status"):
+            self.row_update_status.set_subtitle("Checking GitHub Releases...")
+
+        def _worker() -> None:
+            res = check_for_updates(current_version=__version__, install_method=self._install_method)
+            GLib.idle_add(self._on_update_check_complete, res, user_initiated)
+
+        self._executor.submit(_worker)
+
+    def _on_update_check_complete(self, res: Dict[str, Any], user_initiated: bool) -> bool:
+        self._update_busy = False
+        if hasattr(self, "btn_check_update"):
+            self.btn_check_update.set_sensitive(True)
+
+        self.update_prefs.last_checked_at = time.time()
+        self.update_prefs.save()
+
+        status = res.get("status")
+        if status == "update_available":
+            ver = str(res.get("latest_version", ""))
+            if not user_initiated and self.update_prefs.skipped_version == ver:
+                return False
+            self._available_update = res
+            self._update_dismissed = False
+            if hasattr(self, "row_update_status"):
+                self.row_update_status.set_subtitle(f"Update available: v{ver}")
+            self._update_banner()
+            if user_initiated:
+                self._show_update_dialog()
+        elif status == "up_to_date":
+            self._available_update = None
+            if hasattr(self, "row_update_status"):
+                self.row_update_status.set_subtitle(f"Up to date (v{__version__})")
+            self._update_banner()
+        elif status == "managed_by_snap":
+            if hasattr(self, "row_update_status"):
+                self.row_update_status.set_subtitle(str(res.get("message", "Managed by Snap.")))
+        else:
+            if user_initiated and hasattr(self, "row_update_status"):
+                self.row_update_status.set_subtitle(f"Check failed: {res.get('message', 'Unknown error')}")
+        return False
+
+    def _show_update_dialog(self) -> None:
+        rel = self._available_update
+        if not rel:
+            return
+        ver = rel.get("latest_version", "")
+        notes = (rel.get("release_notes") or "").strip()
+        if len(notes) > 500:
+            notes = notes[:500].rstrip() + "..."
+        body = f"Version v{ver} is available (installed: v{__version__})."
+        if notes:
+            body += f"\n\n{notes}"
+
+        dlg = Adw.MessageDialog(
+            transient_for=self,
+            heading=f"Update Available: v{ver}",
+            body=body,
+        )
+        dlg.add_response("later", "Later")
+        dlg.add_response("skip", "Skip Version")
+        dlg.add_response("release", "Release Page")
+        can_pkg_install = bool(rel.get("asset_url")) and self._install_method in ("deb", "rpm")
+        if can_pkg_install:
+            dlg.add_response("install", "Download & Install")
+            dlg.set_response_appearance("install", Adw.ResponseAppearance.SUGGESTED)
+            dlg.set_default_response("install")
+        else:
+            dlg.set_response_appearance("release", Adw.ResponseAppearance.SUGGESTED)
+            dlg.set_default_response("release")
+
+        dlg.connect("response", self._on_update_dialog_response, rel)
+        dlg.present()
+
+    def _on_update_dialog_response(self, _dlg: Adw.MessageDialog, response: str, rel: Dict[str, Any]) -> None:
+        ver = str(rel.get("latest_version", ""))
+        if response == "later":
+            self._update_dismissed = True
+            self._update_banner()
+        elif response == "skip":
+            self.update_prefs.skipped_version = ver
+            self.update_prefs.save()
+            self._available_update = None
+            self._update_dismissed = True
+            if hasattr(self, "row_update_status"):
+                self.row_update_status.set_subtitle(f"Skipped v{ver}")
+            self._update_banner()
+        elif response == "release":
+            webbrowser.open(str(rel.get("html_url") or DEFAULT_RELEASES_PAGE))
+        elif response == "install":
+            self._download_and_install_update(rel)
+
+    def _download_and_install_update(self, rel: Dict[str, Any]) -> None:
+        if self._update_busy:
+            return
+        self._update_busy = True
+        if hasattr(self, "row_update_status"):
+            self.row_update_status.set_subtitle(f"Downloading & verifying v{rel.get('latest_version', '')}...")
+
+        def _worker() -> None:
+            try:
+                pkg_path = download_and_verify_package(rel)
+                cmd = build_install_command(pkg_path, self._install_method)
+                GLib.idle_add(self._on_update_downloaded, pkg_path, cmd, None, rel)
+            except Exception as e:
+                GLib.idle_add(self._on_update_downloaded, None, None, str(e), rel)
+
+        self._executor.submit(_worker)
+
+    def _on_update_downloaded(
+        self,
+        pkg_path: Optional[str],
+        cmd: Optional[List[str]],
+        err: Optional[str],
+        rel: Dict[str, Any],
+    ) -> bool:
+        self._update_busy = False
+        if err or not pkg_path or not cmd:
+            msg = err or "Unable to build installer command."
+            if hasattr(self, "row_update_status"):
+                self.row_update_status.set_subtitle(f"Update failed: {msg}")
+            dlg = Adw.MessageDialog(
+                transient_for=self,
+                heading="Update Verification Failed",
+                body=f"{msg}\n\nYou can inspect and download the release manually on GitHub.",
+            )
+            dlg.add_response("close", "Close")
+            dlg.add_response("open", "Open Release Page")
+            dlg.set_response_appearance("open", Adw.ResponseAppearance.SUGGESTED)
+            dlg.connect(
+                "response",
+                lambda _d, r: webbrowser.open(str(rel.get("html_url") or DEFAULT_RELEASES_PAGE)) if r == "open" else None,
+            )
+            dlg.present()
+            return False
+
+        try:
+            subprocess.Popen(cmd)
+            if hasattr(self, "row_update_status"):
+                self.row_update_status.set_subtitle(f"Installer started for v{rel.get('latest_version', '')}")
+        except OSError as e:
+            if hasattr(self, "row_update_status"):
+                self.row_update_status.set_subtitle(f"Failed to launch installer: {e}")
+        return False
 
     def _trigger_desktop_notification(self, alert: Dict[str, Any]) -> None:
         if not self.status.get("alerts", {}).get("enabled", True):
@@ -1139,19 +1550,26 @@ class FanControlWindow(Adw.ApplicationWindow):
             self._style_temp(val_lbl, temp)
 
     def _style_temp(self, label: Gtk.Label, temp: Optional[float]) -> None:
+        if temp is None or temp <= 0.0:
+            text, target_cls = "-- °C", "temp-normal"
+        else:
+            text = f"{temp:.1f} °C"
+            if temp >= 78.0:
+                target_cls = "temp-hot"
+            elif temp >= 65.0:
+                target_cls = "temp-warm"
+            else:
+                target_cls = "temp-normal"
+
+        key = id(label)
+        if self._temp_label_cache.get(key) == (text, target_cls):
+            return
+        self._temp_label_cache[key] = (text, target_cls)
+
         for cls in ("temp-normal", "temp-warm", "temp-hot"):
             label.remove_css_class(cls)
-        if temp is None or temp <= 0.0:
-            label.set_label("-- °C")
-            label.add_css_class("temp-normal")
-            return
-        label.set_label(f"{temp:.1f} °C")
-        if temp >= 78.0:
-            label.add_css_class("temp-hot")
-        elif temp >= 65.0:
-            label.add_css_class("temp-warm")
-        else:
-            label.add_css_class("temp-normal")
+        label.set_label(text)
+        label.add_css_class(target_cls)
 
     def _is_tray_running(self) -> bool:
         try:

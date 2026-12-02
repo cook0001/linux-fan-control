@@ -10,6 +10,7 @@ from typing import Optional, Sequence
 from .client import FanClient
 from .curves import VALID_PROFILES
 from .daemon import FanDaemon
+from .updater import check_for_updates
 
 
 def format_status(status: dict) -> str:
@@ -20,6 +21,15 @@ def format_status(status: dict) -> str:
     lines.append(f"Host:          {status.get('machine_model', 'Unknown')} ({status.get('platform', 'unknown')})")
     lines.append(f"Daemon:        {daemon_state}")
     lines.append(f"Mode:          {mode} (profile: {profile})")
+    power_src = status.get("power_source", "ac")
+    sleep_st = status.get("sleep_state", "awake")
+    power_info = status.get("power", {})
+    auto_note = ""
+    if power_info.get("battery_auto_profile_enabled"):
+        bprof = power_info.get("battery_profile", "quiet")
+        act = " [active]" if power_info.get("auto_profile_active") else ""
+        auto_note = f" | battery auto-profile: {bprof}{act}"
+    lines.append(f"Power:         {power_src} | sleep: {sleep_st}{auto_note}")
 
     fans = status.get("fans", [])
     if not fans:
@@ -72,6 +82,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     pct_p.add_argument("--fan", default="all", help="Fan ID or 'all' (default: all)")
 
     subparsers.add_parser("auto", help="Hand fan control back to hardware firmware")
+    chk_p = subparsers.add_parser("check-update", help="Check GitHub Releases for a newer stable version")
+    chk_p.add_argument("--json", action="store_true", dest="as_json", help="Emit raw JSON update status")
     subparsers.add_parser("daemon", help="Run the fan control daemon in the foreground")
     subparsers.add_parser("gui", help="Launch the Linux GTK4 GUI")
     subparsers.add_parser("tray", help="Launch the Linux system tray indicator")
@@ -113,6 +125,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print("Hardware firmware fan control restored")
             return 0
         print(f"Failed to restore firmware control: {client.last_error}", file=sys.stderr)
+        return 1
+
+    if args.command == "check-update":
+        res = check_for_updates()
+        if getattr(args, "as_json", False):
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("status") != "error" else 1
+        st = res.get("status")
+        if st == "update_available":
+            print(
+                f"Update available: Linux Fan Control v{res.get('latest_version')} "
+                f"(current: v{res.get('current_version')})"
+            )
+            print(f"Release page: {res.get('html_url')}")
+            return 0
+        if st == "up_to_date":
+            print(f"Linux Fan Control v{res.get('current_version')} is up to date.")
+            return 0
+        if st == "managed_by_snap":
+            print(res.get("message", "Updates are managed automatically by Snap."))
+            return 0
+        print(f"Update check failed: {res.get('message', 'unknown error')}", file=sys.stderr)
         return 1
 
     if args.command == "daemon":

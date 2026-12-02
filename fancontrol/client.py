@@ -11,12 +11,13 @@ from typing import Any, Dict, List, Optional
 from .config import ConfigManager
 from .curves import FanCurveManager, percent_to_rpm
 from .hardware import HardwareManager
+from .power import read_power_source
 
 
 def candidate_sockets(explicit: Optional[str] = None) -> List[str]:
-    paths: List[str] = []
     if explicit:
-        paths.append(explicit)
+        return [explicit]
+    paths: List[str] = []
     env_sock = os.environ.get("FANCONTROL_SOCKET")
     if env_sock:
         paths.append(env_sock)
@@ -111,8 +112,20 @@ class FanClient:
         resp = self.send_request({"action": "status"})
         return resp is not None and resp.get("status") == "ok"
 
-    def get_status(self) -> Dict[str, Any]:
-        resp = self.send_request({"action": "status"})
+    def get_status(
+        self,
+        include_sensors: bool = True,
+        include_history: bool = True,
+        include_conflicts: bool = True,
+    ) -> Dict[str, Any]:
+        resp = self.send_request(
+            {
+                "action": "status",
+                "include_sensors": include_sensors,
+                "include_history": include_history,
+                "include_conflicts": include_conflicts,
+            }
+        )
         if resp and resp.get("status") == "ok":
             data = resp.get("data", {})
             data["daemon_connected"] = True
@@ -124,11 +137,13 @@ class FanClient:
         assert self._fallback_curves is not None
 
         source = self._config_mgr.get("sensor_source", "max")
-        temps = self._fallback_hw.get_temperatures(source=source)
+        temps = self._fallback_hw.get_temperatures(source=source, include_all_sensors=include_sensors)
         fans = self._fallback_hw.get_fan_statuses()
-        conflicts = self._fallback_hw.check_conflicting_services()
+        conflicts = self._fallback_hw.check_conflicting_services() if include_conflicts else []
         control_temp = temps["control_temp"]
         active_profile = self._fallback_curves.active_profile
+        power_cfg = self._config_mgr.get("power", {})
+        power_src = read_power_source(self._fallback_hw.sysfs_root)
 
         if active_profile == "firmware":
             preview_pct: Optional[float] = None
@@ -147,6 +162,14 @@ class FanClient:
             "daemon_connected": False,
             "authorized": False,
             "mode": "firmware" if active_profile == "firmware" else "curve",
+            "power_source": power_src,
+            "sleep_state": "awake",
+            "power": {
+                "battery_auto_profile_enabled": bool(power_cfg.get("battery_auto_profile_enabled", False)),
+                "battery_profile": str(power_cfg.get("battery_profile", "quiet")),
+                "ac_profile": active_profile,
+                "auto_profile_active": False,
+            },
             "temperatures": temps,
             "fans": fans,
             "sensor_source": source,
@@ -161,6 +184,40 @@ class FanClient:
             "active_alerts": [],
             "history": [],
         }
+
+    def get_summary(self) -> Dict[str, Any]:
+        resp = self.send_request({"action": "summary"})
+        if resp and resp.get("status") == "ok":
+            summary = resp.get("summary", {})
+            summary["daemon_connected"] = True
+            return summary
+
+        self._ensure_fallback()
+        assert self._fallback_hw is not None
+        assert self._fallback_curves is not None
+        source = self._config_mgr.get("sensor_source", "max")
+        temps = self._fallback_hw.get_temperatures(source=source, include_all_sensors=False)
+        fans = self._fallback_hw.get_fan_statuses()
+        active_profile = self._fallback_curves.active_profile
+        return {
+            "daemon_connected": False,
+            "authorized": False,
+            "mode": "firmware" if active_profile == "firmware" else "curve",
+            "active_profile": active_profile,
+            "power_source": read_power_source(self._fallback_hw.sysfs_root),
+            "sleep_state": "awake",
+            "auto_profile_active": False,
+            "control_temp": temps.get("control_temp", 0.0),
+            "cpu_temp": temps.get("cpu_temp", 0.0),
+            "gpu_temps": temps.get("gpu_temps", []),
+            "fans": fans,
+            "manual_overrides": {},
+            "active_alerts": [],
+        }
+
+    def set_power(self, power_cfg: Dict[str, Any]) -> bool:
+        resp = self.send_request({"action": "set_power", "power": power_cfg})
+        return resp is not None and resp.get("status") == "ok"
 
     def set_profile(self, profile_name: str) -> bool:
         resp = self.send_request({"action": "set_profile", "profile": profile_name})

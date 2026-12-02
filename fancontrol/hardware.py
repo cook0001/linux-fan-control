@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .curves import clamp, percent_to_rpm, rpm_to_percent
 
@@ -25,14 +25,30 @@ class HardwareManager:
 
     def __init__(self, sysfs_root: str = "/sys"):
         self.sysfs_root = sysfs_root
-        self.applesmc_path: Optional[str] = self._find_applesmc()
-        self.hwmon_paths: List[str] = sorted(
-            glob.glob(os.path.join(self.sysfs_root, "class", "hwmon", "hwmon*"))
-        )
+        self.applesmc_path: Optional[str] = None
+        self.hwmon_paths: List[str] = []
         self.fans: List[Dict[str, Any]] = []
+        self._temp_sensors: List[Dict[str, Any]] = []
+        self._control_temp_sensors: List[Dict[str, Any]] = []
+        self._machine_model: str = self._read_machine_model()
+        self._last_fan_write: Dict[str, Tuple[bool, Optional[int], float]] = {}
+        self._write_verify_interval: float = 15.0
         self._conflicts_cache: List[str] = []
         self._conflicts_checked_at: float = 0.0
+        self._conflicts_ttl: float = 60.0
+        self.rescan_hardware()
+
+    def rescan_hardware(self) -> None:
+        self.applesmc_path = self._find_applesmc()
+        self.hwmon_paths = sorted(
+            glob.glob(os.path.join(self.sysfs_root, "class", "hwmon", "hwmon*"))
+        )
         self._scan_fans()
+        self._scan_temp_sensors()
+        self.invalidate_write_cache()
+
+    def invalidate_write_cache(self) -> None:
+        self._last_fan_write.clear()
 
     def _find_applesmc(self) -> Optional[str]:
         candidates = sorted(
@@ -151,12 +167,64 @@ class HardwareManager:
                 fan["can_write"] = self._fan_is_writable(fan)
                 self.fans.append(fan)
 
-    def get_machine_model(self) -> str:
+    def _scan_temp_sensors(self) -> None:
+        self._temp_sensors = []
+        self._control_temp_sensors = []
+
+        for hw in self.hwmon_paths:
+            chip_name = self._read_file(os.path.join(hw, "name")) or "unknown"
+            chip_lower = chip_name.lower()
+            hw_base = os.path.basename(hw)
+            power_status_path = os.path.join(hw, "device", "power", "runtime_status")
+            has_power_status = os.path.exists(power_status_path)
+
+            temp_inputs = sorted(glob.glob(os.path.join(hw, "temp*_input")))
+            for t_in in temp_inputs:
+                base = t_in[:-6]
+                sensor_id = f"{hw_base}_{os.path.basename(base)}"
+                label = self._read_file(f"{base}_label") or os.path.basename(base)
+                label_lower = label.lower()
+                crit_raw = self._read_int(f"{base}_crit")
+                crit_c = round(crit_raw / 1000.0, 1) if crit_raw is not None and crit_raw > 0 else None
+
+                if any(k in chip_lower for k in ("coretemp", "k10temp", "zenpower", "cpu_thermal")):
+                    if any(k in label_lower for k in ("package", "tctl", "tdie")):
+                        role = "cpu_pkg"
+                    else:
+                        role = "cpu_core"
+                elif any(k in chip_lower for k in ("amdgpu", "nouveau", "nvidia", "i915", "xe")):
+                    if "edge" in label_lower or "junction" in label_lower or label_lower.startswith("temp"):
+                        role = "gpu"
+                    else:
+                        role = "other"
+                else:
+                    role = "other"
+
+                desc = {
+                    "id": sensor_id,
+                    "chip": chip_name,
+                    "label": label,
+                    "input_path": t_in,
+                    "crit": crit_c,
+                    "role": role,
+                    "power_status_path": power_status_path if has_power_status else None,
+                }
+                self._temp_sensors.append(desc)
+                if role in ("cpu_pkg", "cpu_core", "gpu"):
+                    self._control_temp_sensors.append(desc)
+
+        if not self._control_temp_sensors and self._temp_sensors:
+            self._control_temp_sensors.append(self._temp_sensors[0])
+
+    def _read_machine_model(self) -> str:
         vendor = self._read_file(os.path.join(self.sysfs_root, "class", "dmi", "id", "sys_vendor")) or ""
         product = self._read_file(os.path.join(self.sysfs_root, "class", "dmi", "id", "product_name")) or ""
         if vendor and product:
             return f"{vendor} {product}"
         return product or vendor or ("macOS Host" if sys.platform == "darwin" else "Linux Host")
+
+    def get_machine_model(self) -> str:
+        return self._machine_model
 
     def get_fan_statuses(self) -> List[Dict[str, Any]]:
         statuses: List[Dict[str, Any]] = []
@@ -212,64 +280,68 @@ class HardwareManager:
             )
         return statuses
 
-    def get_temperatures(self, source: str = "max") -> Dict[str, Any]:
+    def get_temperatures(self, source: str = "max", include_all_sensors: bool = True) -> Dict[str, Any]:
         sensors: List[Dict[str, Any]] = []
         cpu_package_temp: Optional[float] = None
         cpu_label = "CPU"
         cpu_core_temps: List[float] = []
         gpu_temps: List[Dict[str, Any]] = []
+        first_valid: Optional[Tuple[float, str, str]] = None
+        runtime_status_cache: Dict[str, Optional[str]] = {}
 
-        for hw in self.hwmon_paths:
-            chip_name = self._read_file(os.path.join(hw, "name")) or "unknown"
-            temp_inputs = sorted(glob.glob(os.path.join(hw, "temp*_input")))
-
-            for t_in in temp_inputs:
-                raw = self._read_int(t_in)
-                if raw is None or raw <= 0 or raw > 150000:
+        sensor_list = self._temp_sensors if include_all_sensors else self._control_temp_sensors
+        for desc in sensor_list:
+            pwr_path = desc.get("power_status_path")
+            if pwr_path:
+                if pwr_path not in runtime_status_cache:
+                    runtime_status_cache[pwr_path] = self._read_file(pwr_path)
+                if runtime_status_cache[pwr_path] == "suspended":
                     continue
 
-                temp_c = round(raw / 1000.0, 1)
-                base = t_in[:-6]
-                sensor_id = f"{os.path.basename(hw)}_{os.path.basename(base)}"
-                label = self._read_file(f"{base}_label") or os.path.basename(base)
-                crit_raw = self._read_int(f"{base}_crit")
-                crit_c = round(crit_raw / 1000.0, 1) if crit_raw is not None and crit_raw > 0 else None
+            raw = self._read_int(desc["input_path"])
+            if raw is None or raw <= 0 or raw > 150000:
+                continue
 
+            temp_c = round(raw / 1000.0, 1)
+            chip_name = desc["chip"]
+            label = desc["label"]
+            role = desc["role"]
+
+            if first_valid is None:
+                first_valid = (temp_c, label, chip_name)
+
+            if include_all_sensors:
                 sensors.append(
                     {
-                        "id": sensor_id,
+                        "id": desc["id"],
                         "chip": chip_name,
                         "label": label,
                         "temp": temp_c,
-                        "crit": crit_c,
+                        "crit": desc["crit"],
                     }
                 )
 
-                chip_lower = chip_name.lower()
-                label_lower = label.lower()
-                if any(k in chip_lower for k in ("coretemp", "k10temp", "zenpower", "cpu_thermal")):
-                    if any(k in label_lower for k in ("package", "tctl", "tdie")):
-                        cpu_package_temp = temp_c
-                        cpu_label = f"{label} ({chip_name})"
-                    else:
-                        cpu_core_temps.append(temp_c)
-                elif any(k in chip_lower for k in ("amdgpu", "nouveau", "nvidia", "i915", "xe")):
-                    if "edge" in label_lower or "junction" in label_lower or label_lower.startswith("temp"):
-                        gpu_temps.append(
-                            {
-                                "id": f"gpu{len(gpu_temps) + 1}",
-                                "name": f"{chip_name} ({label})",
-                                "temp": temp_c,
-                            }
-                        )
+            if role == "cpu_pkg":
+                cpu_package_temp = temp_c
+                cpu_label = f"{label} ({chip_name})"
+            elif role == "cpu_core":
+                cpu_core_temps.append(temp_c)
+            elif role == "gpu":
+                gpu_temps.append(
+                    {
+                        "id": f"gpu{len(gpu_temps) + 1}",
+                        "name": f"{chip_name} ({label})",
+                        "temp": temp_c,
+                    }
+                )
 
         if cpu_package_temp is None:
             if cpu_core_temps:
                 cpu_package_temp = max(cpu_core_temps)
                 cpu_label = "CPU Peak Core"
-            elif sensors:
-                cpu_package_temp = sensors[0]["temp"]
-                cpu_label = f"{sensors[0]['label']} ({sensors[0]['chip']})"
+            elif first_valid is not None:
+                cpu_package_temp = first_valid[0]
+                cpu_label = f"{first_valid[1]} ({first_valid[2]})"
             else:
                 cpu_package_temp = 0.0
                 cpu_label = "Unavailable"
@@ -343,23 +415,45 @@ class HardwareManager:
             return True
         return self._write_file(manual_path, desired)
 
+    def _write_fan_target(self, fan: Dict[str, Any], target_val: int) -> bool:
+        fan_id = fan["id"]
+        now = time.monotonic()
+        cached = self._last_fan_write.get(fan_id)
+        if cached is not None and cached[0] and cached[1] == target_val:
+            if (now - cached[2]) < self._write_verify_interval:
+                return True
+            manual_path = fan.get("manual_path")
+            manual_ok = (manual_path is None) or (self._read_file(manual_path) == "1")
+            out_ok = self._read_int(fan["output_path"]) == target_val
+            if manual_ok and out_ok:
+                self._last_fan_write[fan_id] = (True, target_val, now)
+                return True
+
+        if cached is None or not cached[0] or (now - cached[2]) >= self._write_verify_interval:
+            if not self._ensure_manual_mode(fan, True):
+                self._last_fan_write.pop(fan_id, None)
+                return False
+
+        if self._write_file(fan["output_path"], str(target_val)):
+            self._last_fan_write[fan_id] = (True, target_val, now)
+            return True
+        self._last_fan_write.pop(fan_id, None)
+        return False
+
     def set_fan_percent(self, fan_id: str, percent: float) -> bool:
         fan = next((f for f in self.fans if f["id"] == fan_id), None)
         if not fan:
             return False
 
         pct = clamp(float(percent), 0.0, 100.0)
-        if not self._ensure_manual_mode(fan, True):
-            return False
-
         if fan["driver"] == "applesmc":
             rpm = percent_to_rpm(pct, fan["min_rpm"], fan["max_rpm"])
-            return self._write_file(fan["output_path"], str(rpm))
+            return self._write_fan_target(fan, rpm)
         if fan["driver"] == "hwmon_pwm":
             min_pwm = fan.get("min_pwm", 0)
             max_pwm = fan.get("max_pwm", 255)
             pwm = int(round(min_pwm + (pct / 100.0) * (max_pwm - min_pwm)))
-            return self._write_file(fan["output_path"], str(int(clamp(pwm, min_pwm, max_pwm))))
+            return self._write_fan_target(fan, int(clamp(pwm, min_pwm, max_pwm)))
         return False
 
     def set_fan_rpm(self, fan_id: str, rpm: int) -> bool:
@@ -367,10 +461,8 @@ class HardwareManager:
         if not fan:
             return False
         if fan["driver"] == "applesmc":
-            if not self._ensure_manual_mode(fan, True):
-                return False
             clamped = int(clamp(rpm, fan["min_rpm"], fan["max_rpm"]))
-            return self._write_file(fan["output_path"], str(clamped))
+            return self._write_fan_target(fan, clamped)
         pct = rpm_to_percent(rpm, fan["min_rpm"], fan["max_rpm"])
         return self.set_fan_percent(fan_id, pct)
 
@@ -378,30 +470,44 @@ class HardwareManager:
         fan = next((f for f in self.fans if f["id"] == fan_id), None)
         if not fan:
             return False
-        return self._ensure_manual_mode(fan, False)
+        now = time.monotonic()
+        cached = self._last_fan_write.get(fan_id)
+        if cached is not None and not cached[0] and (now - cached[2]) < self._write_verify_interval:
+            return True
+        if self._ensure_manual_mode(fan, False):
+            self._last_fan_write[fan_id] = (False, None, now)
+            return True
+        self._last_fan_write.pop(fan_id, None)
+        return False
 
     def restore_failsafe(self) -> None:
+        now = time.monotonic()
+        self._last_fan_write.clear()
         for fan in self.fans:
-            self._ensure_manual_mode(fan, False)
+            if self._ensure_manual_mode(fan, False):
+                self._last_fan_write[fan["id"]] = (False, None, now)
 
     def check_conflicting_services(self, force: bool = False) -> List[str]:
         if sys.platform != "linux":
             return []
         now = time.monotonic()
-        if not force and (now - self._conflicts_checked_at) < 30.0:
+        if not force and (now - self._conflicts_checked_at) < self._conflicts_ttl:
             return list(self._conflicts_cache)
         self._conflicts_checked_at = now
         conflicts: List[str] = []
-        for service in CONFLICTING_LINUX_SERVICES:
-            try:
-                res = subprocess.run(
-                    ["systemctl", "is-active", "--quiet", service],
-                    check=False,
-                    timeout=2.0,
-                )
-                if res.returncode == 0:
+        try:
+            res = subprocess.run(
+                ["systemctl", "is-active", *CONFLICTING_LINUX_SERVICES],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=2.0,
+            )
+            lines = res.stdout.splitlines()
+            for service, state in zip(CONFLICTING_LINUX_SERVICES, lines):
+                if state.strip() == "active":
                     conflicts.append(service)
-            except (OSError, subprocess.SubprocessError):
-                break
+        except (OSError, subprocess.SubprocessError):
+            pass
         self._conflicts_cache = conflicts
         return list(conflicts)
