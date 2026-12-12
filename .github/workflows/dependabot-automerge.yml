@@ -40,13 +40,13 @@ jobs:
           UPDATE_OK=$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}/commits" --paginate --slurp \
             | jq -r '
               [.[][]] as $commits |
-              ($commits | length > 0) and
-              ($commits | all(.author.login? == "dependabot[bot]")) and
               ([ $commits[].commit.message
                  | capture("(?m)^---\\nupdated-dependencies:\\n(?<block>[\\s\\S]*?)\\n\\.\\.\\.(?:\\n|$)")?
                  | .block
                  | [match("(?m)^\\s+update-type:\\s*(\\S+)"; "g") | .captures[0].string]
                ] | flatten) as $types |
+              ($commits | length > 0) and
+              ($commits | all(.author.login? == "dependabot[bot]")) and
               ($types | length > 0) and
               ($types | all(. == "version-update:semver-patch" or . == "version-update:semver-minor"))
             ')
@@ -57,7 +57,7 @@ jobs:
           fi
 
           CHECKS_OK=$(gh api "repos/${GH_REPO}/commits/${HEAD_SHA}/check-runs" --paginate --slurp \
-            | jq -r '[.[].check_runs[] | select(.name != "Dependabot Auto-Merge" and .name != "merge" and .name != "Merge Verified Dependabot PR")] | length > 0 and all(.status == "completed" and (.conclusion == "success" or .conclusion == "neutral" or .conclusion == "skipped"))')
+            | jq -r '[.[].check_runs[] | select(.name != "Dependabot Auto-Merge" and .name != "merge" and .name != "Merge Verified Dependabot PR")] as $runs | ($runs | length > 0) and ($runs | all(.status == "completed" and (.conclusion == "success" or .conclusion == "neutral" or .conclusion == "skipped")))')
 
           if [ "$CHECKS_OK" != "true" ]; then
             echo "Check runs for $HEAD_SHA are not all completed successfully yet."
