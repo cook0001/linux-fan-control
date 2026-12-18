@@ -61,6 +61,10 @@ Snap packaging metadata is maintained in `snap/snapcraft.yaml` (`base: core26`, 
 python3 -m unittest discover -s tests -v
 ```
 
+## Support
+
+Optional support is welcome via [GitHub Sponsors](https://github.com/sponsors/cook0001) or [Ko-fi](https://ko-fi.com/patchcraft).
+
 ## License
 
 BSD-3-Clause
