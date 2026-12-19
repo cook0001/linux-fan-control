@@ -1,6 +1,7 @@
 name: Dependabot Auto-Merge
 
 on:
+  # zizmor: ignore[dangerous-triggers] API-only Dependabot PR check & squash-merge; never checks out PR code
   workflow_run:
     workflows: ["CI"]
     types: [completed]

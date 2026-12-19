@@ -1,0 +1,6 @@
+# Existing workflows track action major tags via Dependabot rather than commit SHAs.
+# Keep all other high-severity audits (template-injection, github-app, excessive-permissions,
+# dangerous-triggers, cache-poisoning, etc.) active.
+rules:
+  unpinned-uses:
+    disable: true

@@ -47,6 +47,7 @@ jobs:
           private-key: ${{ secrets.PATCHCRAFT_SYNC_APP_PRIVATE_KEY }}
           owner: cook0001
           repositories: "fancontrol.patchcraft.dev,patchcraft.dev"
+          permission-contents: write
 
       - name: Dispatch release payload
         if: steps.check.outputs.configured == 'true'
