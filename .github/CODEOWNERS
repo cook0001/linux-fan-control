@@ -1,0 +1,10 @@
+# Require maintainer review for agent policy files, daemon/hardware code, scripts, packaging, CI, and tests.
+/AGENTS.md @cook0001
+/CLAUDE.md @cook0001
+/.github/ @cook0001
+/pyproject.toml @cook0001
+/fancontrol/ @cook0001
+/bin/ @cook0001
+/scripts/ @cook0001
+/snap/ @cook0001
+/tests/ @cook0001

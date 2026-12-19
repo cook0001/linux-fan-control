@@ -1,0 +1,57 @@
+name: Agent Policy Integrity
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: agent-policy-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Verify Agent Policy Files
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted tree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: trusted
+          persist-credentials: false
+
+      - name: Checkout pull request
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: pr
+          persist-credentials: false
+
+      - name: Verify agent policy and enforcement files
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IS_POLICY_UPDATE_PR: ${{ contains(github.event.pull_request.labels.*.name, 'policy-update') }}
+        run: |
+          set -euo pipefail
+          script="trusted/.github/scripts/check_agent_policy.py"
+          if [ "$EVENT_NAME" = "pull_request" ] && [ ! -f "$script" ]; then
+            script="pr/.github/scripts/check_agent_policy.py"
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            args=(--root pr --base trusted)
+            if [ "$IS_POLICY_UPDATE_PR" = "true" ]; then
+              args+=(--allow-policy-update)
+            fi
+            python3 -I "$script" "${args[@]}"
+          else
+            python3 -I "$script" --root trusted
+          fi
