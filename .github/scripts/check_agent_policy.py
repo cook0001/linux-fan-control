@@ -34,6 +34,7 @@ REQUIRED_POLICY_FILES = (
 
 AGENTS_REQUIRED_MARKERS = (
     "Human Verification Gate",
+    "Manual Fork & Clone Only",
     "gh api user",
     "repos/cook0001/linux-fan-control/contributors",
     "Hard Red Lines",
