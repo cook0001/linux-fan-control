@@ -1,0 +1,95 @@
+name: ThermalCtl Parity Check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tests/fixtures/curve_vectors.json'
+      - 'fancontrol/daemon.py'
+      - 'fancontrol/curves.py'
+      - 'fancontrol/config.py'
+      - '.github/scripts/check_thermalctl_parity.py'
+      - '.github/workflows/thermalctl-parity.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'tests/fixtures/curve_vectors.json'
+      - 'fancontrol/daemon.py'
+      - 'fancontrol/curves.py'
+      - 'fancontrol/config.py'
+      - '.github/scripts/check_thermalctl_parity.py'
+      - '.github/workflows/thermalctl-parity.yml'
+  schedule:
+    - cron: '15 14 * * 1'
+  workflow_dispatch:
+    inputs:
+      sync_issue:
+        description: 'Open, update, or close the deduplicated drift issue'
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: thermalctl-parity-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Verify ThermalCtl Parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout linux-fan-control
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: linux
+          persist-credentials: false
+
+      - name: Checkout ThermalCtl
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: cook0001/ThermalCtl
+          path: macos
+          persist-credentials: false
+
+      - name: Run parity verification
+        run: python3 -I linux/.github/scripts/check_thermalctl_parity.py --linux-root linux --macos-root macos
+
+  sync-issue:
+    name: Sync Parity Drift Issue
+    needs: [check]
+    if: always() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.sync_issue == true))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout linux-fan-control
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: linux
+          persist-credentials: false
+
+      - name: Checkout ThermalCtl
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: cook0001/ThermalCtl
+          path: macos
+          persist-credentials: false
+
+      - name: Sync deduplicated tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 -I linux/.github/scripts/check_thermalctl_parity.py \
+            --linux-root linux \
+            --macos-root macos \
+            --sync-issue
