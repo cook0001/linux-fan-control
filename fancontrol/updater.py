@@ -17,9 +17,11 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import __version__
 
 REPO_SLUG = "cook0001/linux-fan-control"
+PROXY_LATEST_RELEASE_URL = "https://updates.patchcraft.dev/linux-fan-control/releases/latest"
 LATEST_RELEASE_URL = f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"
 DEFAULT_RELEASES_PAGE = f"https://github.com/{REPO_SLUG}/releases"
 ALLOWED_HOSTS = frozenset({"github.com", "api.github.com"})
+ALLOWED_METADATA_HOSTS = ALLOWED_HOSTS | frozenset({"updates.patchcraft.dev"})
 
 
 def parse_semver(raw: str) -> Optional[Tuple[int, int, int]]:
@@ -52,6 +54,16 @@ def is_allowed_url(url: str) -> bool:
         return False
     host = parsed.hostname.lower()
     return host in ALLOWED_HOSTS or host.endswith(".githubusercontent.com")
+
+
+def is_allowed_metadata_url(url: str) -> bool:
+    if is_allowed_url(url):
+        return True
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception:
+        return False
+    return parsed.scheme.lower() == "https" and (parsed.hostname or "").lower() in ALLOWED_METADATA_HOSTS
 
 
 def parse_sha256sums(text: str) -> Dict[str, str]:
@@ -240,7 +252,7 @@ def parse_latest_release(
 def check_for_updates(
     current_version: str = __version__,
     install_method: Optional[str] = None,
-    endpoint_url: str = LATEST_RELEASE_URL,
+    endpoint_url: str = PROXY_LATEST_RELEASE_URL,
     timeout: float = 15.0,
 ) -> Dict[str, Any]:
     method = install_method or detect_install_method()
@@ -251,24 +263,32 @@ def check_for_updates(
             "install_method": "snap",
             "message": "Updates are managed automatically by Snap.",
         }
-    if not is_allowed_url(endpoint_url):
-        return {"status": "error", "message": "Disallowed update endpoint"}
+    candidates = [endpoint_url]
+    if endpoint_url == PROXY_LATEST_RELEASE_URL:
+        candidates.append(LATEST_RELEASE_URL)
 
-    req = urllib.request.Request(
-        endpoint_url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": f"linux-fan-control/{current_version}",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if getattr(resp, "status", 200) >= 400:
-                return {"status": "error", "message": f"GitHub API returned HTTP {resp.status}"}
-            payload = json.loads(resp.read().decode("utf-8"))
-        return parse_latest_release(payload, current_version=current_version, install_method=method)
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e:
-        return {"status": "error", "message": str(e)}
+    last_err = "Disallowed update endpoint"
+    for url in candidates:
+        if not is_allowed_metadata_url(url):
+            last_err = "Disallowed update endpoint"
+            continue
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": f"linux-fan-control/{current_version}",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if getattr(resp, "status", 200) >= 400:
+                    last_err = f"Update API returned HTTP {resp.status}"
+                    continue
+                payload = json.loads(resp.read().decode("utf-8"))
+            return parse_latest_release(payload, current_version=current_version, install_method=method)
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e:
+            last_err = str(e)
+    return {"status": "error", "message": last_err}
 
 
 def download_and_verify_package(
