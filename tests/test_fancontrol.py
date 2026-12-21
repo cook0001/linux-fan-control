@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -590,6 +592,55 @@ class TestUpdater(unittest.TestCase):
         self.assertEqual(rc, 0)
         parsed = json.loads(mp.call_args[0][0])
         self.assertEqual(parsed["status"], "up_to_date")
+
+
+class TestGuiConstructors(unittest.TestCase):
+    def test_gtk4_widget_constructor_properties_valid(self) -> None:
+        gui_files = [
+            Path(__file__).resolve().parent.parent / "fancontrol" / "gui.py",
+            Path(__file__).resolve().parent.parent / "fancontrol" / "charts.py",
+        ]
+        calls = []
+        for path in gui_files:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in ("Gtk", "Adw")
+                ):
+                    kw_names = [kw.arg for kw in node.keywords if kw.arg is not None]
+                    self.assertNotIn(
+                        "size_request",
+                        kw_names,
+                        f"{path.name}:{node.lineno} passes invalid size_request kwarg; use set_size_request()",
+                    )
+                    calls.append((path.name, node.lineno, node.func.value.id, node.func.attr, kw_names))
+
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                import gi
+
+                gi.require_version("Gtk", "4.0")
+                gi.require_version("Adw", "1")
+                from gi.repository import Adw, GObject, Gtk
+        except (ImportError, ValueError):
+            return
+
+        modules = {"Gtk": Gtk, "Adw": Adw}
+        for filename, lineno, mod_name, cls_name, kw_names in calls:
+            cls = getattr(modules[mod_name], cls_name, None)
+            if not isinstance(cls, type) or not issubclass(cls, GObject.GObject):
+                continue
+            valid_props = {ps.name.replace("-", "_") for ps in GObject.list_properties(cls)}
+            for kw in kw_names:
+                self.assertIn(
+                    kw.replace("-", "_"),
+                    valid_props,
+                    f"{filename}:{lineno} passes unknown GObject property {kw!r} to {mod_name}.{cls_name}",
+                )
 
 
 if __name__ == "__main__":
