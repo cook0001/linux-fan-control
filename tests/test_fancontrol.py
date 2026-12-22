@@ -1,4 +1,4 @@
-"""Comprehensive test suite for fancontrol core, hardware, daemon IPC, client, and CLI."""
+"""Unit and integration tests for fancontrol core, hardware, daemon IPC, client, and CLI."""
 
 from __future__ import annotations
 
