@@ -3,7 +3,7 @@ title: Linux Fan Control
 base: core26
 version: '2.1.6'
 summary: Hardware fan controller and thermal monitor for Linux
-license: BSD-3-Clause
+license: CPAL-1.0
 icon: assets/icons/fan-control.svg
 contact: https://github.com/cook0001/linux-fan-control/issues
 issues: https://github.com/cook0001/linux-fan-control/issues

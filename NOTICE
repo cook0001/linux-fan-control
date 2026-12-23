@@ -1,0 +1,28 @@
+Linux Fan Control
+Copyright (c) 2026 Daniel Cook (cook0001), d/b/a PatchCraft. All Rights Reserved.
+Official Repository: https://github.com/cook0001/linux-fan-control
+
+LICENSING & COMMERCIAL DUAL-LICENSE
+This software is dual-licensed under the Common Public Attribution License
+Version 1.0 (CPAL-1.0; see LICENSE) and commercial licenses offered by Daniel
+Cook (d/b/a PatchCraft; see COMMERCIAL-LICENSE.md and
+https://patchcraft.dev/licensing/).
+
+COPYRIGHT MANAGEMENT INFORMATION NOTICE (17 U.S.C. § 1202)
+All copyright notices, SPDX-License-Identifier headers, CPAL-1.0 Exhibit A and
+Exhibit B notices, author identifiers, and licensing metadata appearing in
+source files, documentation, binaries, and user interfaces constitute Copyright
+Management Information protected under 17 U.S.C. § 1202. Intentional removal or
+alteration of this information without authorization is prohibited by federal
+law.
+
+TRADEMARKS & BRAND SEPARATION
+The CPAL-1.0 license applies to source code only and grants no trademark rights
+in "PatchCraft", "Linux Fan Control", project logos, app icons, domains
+(*.patchcraft.dev), bundle/package identifiers, or code-signing identities.
+Modified forks or unofficial binaries must rename the product, replace artwork,
+and change bundle identifiers. See TRADEMARKS.md.
+
+SAFETY & LIABILITY DISCLAIMER
+See DISCLAIMER.md for domain-specific safety, operational, and compliance
+notices.

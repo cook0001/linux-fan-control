@@ -8,7 +8,7 @@ version = "2.1.6"
 description = "Hardware fan controller and thermal monitor for Linux (Apple SMC and hwmon)"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "BSD-3-Clause" }
+license = { text = "CPAL-1.0" }
 authors = [
     { name = "Daniel Cook" }
 ]

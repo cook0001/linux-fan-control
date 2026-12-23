@@ -1,0 +1,23 @@
+name: License Compliance
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: license-compliance-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  license-compliance:
+    name: Verify License, CMI & SPDX Compliance
+    uses: cook0001/.github/.github/workflows/license-compliance.yml@565c909e38b5a19ec9685cb7786fbd04d62a81e9 # main
+    with:
+      mode: cpal-dual
+    permissions:
+      contents: read
