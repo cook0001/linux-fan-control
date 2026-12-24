@@ -1,7 +1,7 @@
 name: linux-fan-control
 title: Linux Fan Control
 base: core26
-version: '2.1.6'
+version: '2.1.7'
 summary: Hardware fan controller and thermal monitor for Linux
 license: CPAL-1.0
 icon: assets/icons/fan-control.svg
